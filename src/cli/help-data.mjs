@@ -201,10 +201,10 @@ const EFFECTS = Object.freeze({
     'Apply verifies every destination digest before source removal and writes a relocation receipt.',
   ],
   broker: [
-    'Status reports live or offline recovery evidence; reconcile can restart the exact pinned broker when discovery is missing.',
+    'Status reports live or offline recovery evidence; reconcile can start the installed broker when discovery is missing.',
     'Offline candidate ranking uses verified authority and authenticated chronology; each candidate carries its own exact reconcile command, while unverifiable records are retained without a command.',
     'Ambiguous launch outcomes remain unresolved until exact provider observation; reconcile never replays the launch.',
-    'A prior review pinned to another runtime remains recovery-only under the current broker; suspend fences exactly one review.',
+    'A historical runtime reference permits recovery-only broker work; suspend fences exactly one review.',
     'Stop refuses runnable or unreconciled work and addresses only the authenticated instance.',
     'Socket access denied requires approved host execution by the same participant session; copying another session ID into a parent process does not establish identity.',
   ],
@@ -837,7 +837,7 @@ const ERROR_CATALOG = Object.freeze({
   APR_BROKER_REGISTRATION_CONFLICT: {
     message: 'A broker review ID is already bound to different immutable registration evidence.',
     recovery:
-      'Preserve the existing registration, inspect its exact request digest, workspace, and runtime image, then use explicit recovery.',
+      'Preserve the existing registration, inspect its exact request digest, workspace, and runtime identity, then use explicit recovery.',
   },
   APR_BROKER_STOP_REFUSED: {
     message: 'The project broker still owns runnable or unreconciled work.',

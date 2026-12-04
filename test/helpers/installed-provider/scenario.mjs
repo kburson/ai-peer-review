@@ -56,7 +56,7 @@ try {
     runtimeImage: JSON.parse(process.env.APR_FIXTURE_IMAGE),
     versions: {
       package_version: packageVersion,
-      broker_protocol_version: 1,
+      broker_protocol_version: 2,
       node_major: Number(process.versions.node.split('.')[0]),
     },
   });

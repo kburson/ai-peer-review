@@ -16,6 +16,7 @@ import { Worker } from 'node:worker_threads';
 
 import { reconcileRegistrations, registerReview } from '../../src/broker/registry.mjs';
 import { pinRuntimeImage, verifyRuntimeImage } from '../../src/broker/runtime-image.mjs';
+import { describeInstalledRuntime } from '../../src/broker/installed-runtime.mjs';
 import { runNpm } from '../helpers/npm-command.mjs';
 
 const DIGEST_A = 'a'.repeat(64);
@@ -89,6 +90,7 @@ function fixture(t) {
     dependency,
     nodeExecutable,
     image,
+    installed: describeInstalledRuntime(),
     project,
     store: {
       root: path.join(project.physicalRoot, '.scratch', 'peer-review', 'broker', 'registrations'),
@@ -401,11 +403,11 @@ test('registerReview is idempotent only for the exact immutable registration', (
   );
   mkdirSync(workspace, { recursive: true });
   const first = registerReview(
-    { project: value.project, requestDigest: DIGEST_A, workspace, runtime: value.image },
+    { project: value.project, requestDigest: DIGEST_A, workspace, runtime: value.installed },
     { ...value.store, now: () => '2026-09-20T12:00:00.000Z' }
   );
   const retry = registerReview(
-    { project: value.project, requestDigest: DIGEST_A, workspace, runtime: value.image },
+    { project: value.project, requestDigest: DIGEST_A, workspace, runtime: value.installed },
     { ...value.store, now: () => '2026-09-20T13:00:00.000Z' }
   );
   assert.deepEqual(retry, first);
@@ -413,7 +415,7 @@ test('registerReview is idempotent only for the exact immutable registration', (
   assert.throws(
     () =>
       registerReview(
-        { project: value.project, requestDigest: DIGEST_B, workspace, runtime: value.image },
+        { project: value.project, requestDigest: DIGEST_B, workspace, runtime: value.installed },
         value.store
       ),
     (error) =>
@@ -436,7 +438,7 @@ test('registration identity includes the exact workspace instead of deduplicatin
       project: value.project,
       requestDigest: DIGEST_A,
       workspace: workspaceA,
-      runtime: value.image,
+      runtime: value.installed,
     },
     value.store
   );
@@ -445,7 +447,7 @@ test('registration identity includes the exact workspace instead of deduplicatin
       project: value.project,
       requestDigest: DIGEST_A,
       workspace: workspaceB,
-      runtime: value.image,
+      runtime: value.installed,
     },
     value.store
   );
@@ -471,7 +473,7 @@ test('registerReview rejects symlinked store and workspace ancestors without for
   assert.throws(
     () =>
       registerReview(
-        { project: value.project, requestDigest: DIGEST_A, workspace, runtime: value.image },
+        { project: value.project, requestDigest: DIGEST_A, workspace, runtime: value.installed },
         value.store
       ),
     (error) => error.code === 'APR_BROKER_REGISTRATION_INVALID'
@@ -493,7 +495,7 @@ test('registerReview rejects symlinked store and workspace ancestors without for
           project: value.project,
           requestDigest: DIGEST_A,
           workspace: foreignWorkspace,
-          runtime: value.image,
+          runtime: value.installed,
         },
         value.store
       ),
@@ -513,7 +515,7 @@ test('reconcileRegistrations preserves exact live authority and fences missing o
   );
   mkdirSync(workspace, { recursive: true });
   const registration = registerReview(
-    { project: value.project, requestDigest: DIGEST_A, workspace, runtime: value.image },
+    { project: value.project, requestDigest: DIGEST_A, workspace, runtime: value.installed },
     value.store
   );
   const reconciled = await reconcileRegistrations({
@@ -523,7 +525,7 @@ test('reconcileRegistrations preserves exact live authority and fences missing o
       status: 'active',
       workspace: inspected,
       request_digest: DIGEST_A,
-      runtime_digest: value.image.digest,
+      runtime_digest: value.installed.digest,
       event_authority: 'exact',
       output_reservation: 'exact',
     }),
@@ -538,14 +540,13 @@ test('reconcileRegistrations preserves exact live authority and fences missing o
     }),
     (error) => error.code === 'APR_BROKER_REGISTRATION_RECOVERY_REQUIRED'
   );
-  rmSync(value.image.root, { recursive: true, force: true });
   await assert.rejects(
     reconcileRegistrations({
       project: value.project,
       store: value.store,
       inspectAuthority: async () => ({ status: 'active' }),
     }),
-    (error) => error.code === 'APR_BROKER_RUNTIME_MISSING'
+    (error) => error.code === 'APR_BROKER_REGISTRATION_RECOVERY_REQUIRED'
   );
 });
 
@@ -560,7 +561,7 @@ test('reconcileRegistrations rejects a registered workspace replaced by a symlin
   );
   mkdirSync(workspace, { recursive: true });
   registerReview(
-    { project: value.project, requestDigest: DIGEST_A, workspace, runtime: value.image },
+    { project: value.project, requestDigest: DIGEST_A, workspace, runtime: value.installed },
     value.store
   );
   const foreign = path.join(value.root, 'foreign-replaced-workspace');
@@ -598,8 +599,8 @@ test('reconcileRegistrations rebuilds only exact contained authority and ignores
       status: 'active',
       workspace: inspected,
       request_digest: DIGEST_A,
-      runtime: value.image,
-      runtime_digest: value.image.digest,
+      runtime: value.installed,
+      runtime_digest: value.installed.digest,
       event_authority: 'exact',
       output_reservation: 'exact',
     }),
@@ -620,7 +621,7 @@ test('reconcileRegistrations rebuilds only exact contained authority and ignores
       inspectAuthority: async () => ({
         status: 'active',
         request_digest: DIGEST_A,
-        runtime: value.image,
+        runtime: value.installed,
         event_authority: 'unknown',
         output_reservation: 'exact',
       }),
@@ -664,7 +665,7 @@ test('reconcileRegistrations fences a claimed owned record outside the closed sc
   );
   mkdirSync(workspace, { recursive: true });
   const registration = registerReview(
-    { project: value.project, requestDigest: DIGEST_A, workspace, runtime: value.image },
+    { project: value.project, requestDigest: DIGEST_A, workspace, runtime: value.installed },
     value.store
   );
   const stored = JSON.parse(readFileSync(registration.registration_file, 'utf8'));
@@ -679,7 +680,7 @@ test('reconcileRegistrations fences a claimed owned record outside the closed sc
       inspectAuthority: async () => ({
         status: 'active',
         request_digest: DIGEST_A,
-        runtime_digest: value.image.digest,
+        runtime_digest: value.installed.digest,
         event_authority: 'exact',
         output_reservation: 'exact',
       }),

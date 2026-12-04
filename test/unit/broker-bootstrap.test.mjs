@@ -32,6 +32,7 @@ function fixture(t) {
     versions: { package_version: '0.3.0', broker_protocol_version: 1, node_major: 26 },
     runtimeImage: {
       root: path.join(root, 'image'),
+      entrypoint: path.join(root, 'image/bin/peer-review.mjs'),
       nodeExecutable: path.join(root, 'image/node'),
       digest: `sha256:${'b'.repeat(64)}`,
     },

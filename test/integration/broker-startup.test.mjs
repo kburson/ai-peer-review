@@ -743,6 +743,47 @@ test('restart repairs interruption inside authority creation before broker recon
   );
 });
 
+test('runtime drift preserves incomplete startup evidence without blocking unrelated broker work', async (t) => {
+  const fx = fixture();
+  t.after(fx.cleanup);
+  const input = request(fx.root);
+  await assert.rejects(
+    startReview(input, {
+      ...fixtureStartupDeps,
+      initializeReview: async (...args) => {
+        await initializeReview(...args);
+        throw new Error('inside-authority');
+      },
+    }),
+    /inside-authority/
+  );
+  const workspace = path.join(fx.root, '.scratch/peer-review/transaction-review');
+  const journal = registry.readStartupJournal(workspace);
+  const before = readFileSync(path.join(workspace, 'events.jsonl'));
+  const drifted = {
+    ...journal,
+    runtime: { ...journal.runtime, digest: `sha256:${'a'.repeat(64)}` },
+  };
+  writeFileSync(path.join(workspace, 'startup-request.json'), JSON.stringify(drifted));
+  await assert.rejects(
+    startReview(input, {
+      ...fixtureStartupDeps,
+      ensureBroker: async () => assert.fail('must not reconnect for an incompatible exact retry'),
+    }),
+    { code: 'APR_BROKER_RUNTIME_MISSING' }
+  );
+  assert.deepEqual(readFileSync(path.join(workspace, 'events.jsonl')), before);
+  assert.equal(existsSync(path.join(workspace, 'collateral-reservation.json')), false);
+  assert.deepEqual(
+    await registry.reconcileRegistrations({
+      project: { physicalRoot: fx.root, digest: journal.descriptor.project_root_digest },
+      store: { root: path.join(fx.root, '.scratch/peer-review/broker/registrations') },
+      inspectAuthority: registry.inspectStartupAuthority,
+    }),
+    []
+  );
+});
+
 test('activation snapshots mutable phases and time before reserving authority', async (t) => {
   const fx = fixture();
   t.after(fx.cleanup);
@@ -895,15 +936,124 @@ test('manual fence revalidates a launch outcome changed during suspension', asyn
   assert.equal(existsSync(path.join(started.paths.workspace, 'manual-fence.json')), false);
 });
 
-test('registered exact retry stays offline and retains the originally pinned runtime', async (t) => {
+test('broker startup records the executing installed package without creating a project runtime', async (t) => {
+  const fx = fixture();
+  t.after(fx.cleanup);
+  const started = await startReview(request(fx.root), fixtureStartupDeps);
+  const journal = registry.readStartupJournal(started.paths.workspace);
+  const installedRoot = realpathSync(path.resolve(import.meta.dirname, '../..'));
+  assert.equal(existsSync(path.join(fx.root, '.scratch/peer-review/runtimes')), false);
+  assert.deepEqual(Object.keys(journal.runtime).sort(), [
+    'digest',
+    'entrypoint',
+    'nodeExecutable',
+    'root',
+  ]);
+  assert.equal(journal.runtime.root, installedRoot);
+  assert.equal(journal.runtime.nodeExecutable, realpathSync(process.execPath));
+  assert.equal(journal.runtime.entrypoint, path.join(installedRoot, 'bin/peer-review.mjs'));
+  assert.equal(journal.versions.package_version, '0.4.1');
+});
+
+test('broker registration reads a historical image reference after the image is absent', async (t) => {
+  const fx = fixture();
+  t.after(fx.cleanup);
+  const started = await startReview(request(fx.root), fixtureStartupDeps);
+  const journalFile = path.join(started.paths.workspace, 'startup-request.json');
+  const journal = registry.readStartupJournal(started.paths.workspace);
+  const registration = JSON.parse(readFileSync(journal.registration_file, 'utf8'));
+  const root = path.join(
+    realpathSync(fx.root),
+    '.scratch/peer-review/runtimes',
+    journal.request_digest
+  );
+  const historical = {
+    root,
+    entrypoint: path.join(root, 'package/bin/peer-review.mjs'),
+    nodeExecutable: path.join(root, 'node/node'),
+    digest: `sha256:${'a'.repeat(64)}`,
+  };
+  const journalBytes = JSON.stringify({
+    ...journal,
+    versions: { ...journal.versions, broker_protocol_version: 1 },
+    runtime: { ...historical, files: [] },
+  });
+  const registrationBytes = JSON.stringify({ ...registration, runtime: historical });
+  writeFileSync(journalFile, journalBytes);
+  writeFileSync(journal.registration_file, registrationBytes);
+  assert.equal(
+    registry.historicalRuntimeMatchesRegistration(
+      started.paths.workspace,
+      registry.readStartupJournal(started.paths.workspace)
+    ),
+    true
+  );
+  assert.equal(existsSync(root), false);
+
+  const restored = await registry.reconcileRegistrations({
+    project: { physicalRoot: realpathSync(fx.root), digest: registration.project_digest },
+    store: { root: path.dirname(journal.registration_file) },
+    inspectAuthority: registry.inspectStartupAuthority,
+  });
+  assert.equal(restored.length, 1);
+  assert.deepEqual(restored[0].runtime, historical);
+  assert.equal(readFileSync(journalFile, 'utf8'), journalBytes);
+  assert.equal(readFileSync(journal.registration_file, 'utf8'), registrationBytes);
+  unlinkSync(journal.registration_file);
+  const rebuilt = await registry.reconcileRegistrations({
+    project: { physicalRoot: realpathSync(fx.root), digest: registration.project_digest },
+    store: { root: path.dirname(journal.registration_file) },
+    inspectAuthority: registry.inspectStartupAuthority,
+  });
+  assert.equal(rebuilt.length, 1);
+  assert.deepEqual(rebuilt[0].runtime, historical);
+  assert.equal(readFileSync(journalFile, 'utf8'), journalBytes);
+  assert.equal(existsSync(root), false);
+  const invoke = async (model, execFile) => {
+    const stderr = [];
+    const exit = await run(
+      [
+        'launch-reviewer',
+        started.paths.reviewer_invitation,
+        '--host',
+        'claude',
+        '--model',
+        model,
+        '--effort',
+        'medium',
+        '--json',
+      ],
+      {
+        cwd: fx.root,
+        env: {},
+        stdout: { write() {} },
+        stderr: { write: (value) => stderr.push(String(value)) },
+        execFile,
+      }
+    );
+    return { exit, stderr: stderr.join('') };
+  };
+  const refused = await invoke('wrong-model', () =>
+    assert.fail('unsafe launch must not call Claude')
+  );
+  assert.notEqual(refused.exit, 0);
+  assert.match(refused.stderr, /APR_BROKER_RUNTIME_MISSING/);
+  let argv;
+  await invoke('claude-opus-5', async (_command, args) => {
+    argv = JSON.stringify(args);
+    return { stdout: '', stderr: '' };
+  });
+  assert.ok(argv.includes(journal.runtime.entrypoint.replaceAll('\\', '/')));
+  assert.equal(argv.includes(historical.entrypoint.replaceAll('\\', '/')), false);
+  assert.equal(readFileSync(journalFile, 'utf8'), journalBytes);
+});
+
+test('registered exact retry stays offline and retains its recorded installed runtime', async (t) => {
   const fx = fixture();
   t.after(fx.cleanup);
   const first = await startReview(request(fx.root), fixtureStartupDeps);
   const second = await startReview(request(fx.root), {
     ...fixtureStartupDeps,
-    pinRuntimeImage: () => {
-      throw new Error('must not repin');
-    },
     ensureBroker: () => {
       throw new Error('must not reconnect completed startup');
     },
@@ -943,7 +1093,7 @@ test('startup uses the broker platform OS principal for project identity', async
   assert.equal(principal, 'os-principal-fixture');
 });
 
-test('broker preparation uses the pinned package version instead of the invoking package version', async (t) => {
+test('broker preparation uses the invoking package version and installed-runtime protocol', async (t) => {
   const fx = fixture();
   t.after(fx.cleanup);
   let observed;
@@ -954,7 +1104,8 @@ test('broker preparation uses the pinned package version instead of the invoking
       return { close() {} };
     },
   });
-  assert.equal(observed.package_version, '9.8.7-fixture');
+  assert.equal(observed.package_version, '0.4.1');
+  assert.equal(observed.broker_protocol_version, 2);
 });
 
 test('corrupt startup evidence fails closed without a provider retry or journal deletion', async (t) => {
@@ -1724,7 +1875,6 @@ function dependencies(providerCalls = []) {
         },
       },
     },
-    pinRuntimeImage: fixtureStartupDeps.pinRuntimeImage,
   };
 }
 

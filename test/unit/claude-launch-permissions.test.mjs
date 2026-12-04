@@ -1,3 +1,4 @@
+import { describeInstalledRuntime } from '../../src/broker/installed-runtime.mjs';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -238,17 +239,11 @@ test('unsealed PATH aliases never replace the package command', (t) => {
   assert.match(claudeJoinCommand(unsafe), /peer-review\.mjs join /);
 });
 
-test('broker review launches through its verified pinned image inside the project', (t) => {
-  const fx = fixture('claude pinned image ');
+test('broker review launches through the executing installed package', (t) => {
+  const fx = fixture('claude installed runtime ');
   t.after(fx.cleanup);
-  const root = path.join(fx.repositoryRoot, '.scratch', 'peer-review', 'runtimes', 'image');
-  const nodeExecutable = path.join(root, 'node', 'node');
-  const entrypoint = path.join(root, 'package', 'bin', 'peer-review.mjs');
-  mkdirSync(path.dirname(nodeExecutable), { recursive: true });
-  mkdirSync(path.dirname(entrypoint), { recursive: true });
-  writeFileSync(nodeExecutable, 'node');
-  writeFileSync(entrypoint, 'cli');
-  const runtimeImage = { root, nodeExecutable, entrypoint, digest: `sha256:${'a'.repeat(64)}` };
+  const runtimeImage = describeInstalledRuntime();
+  const { entrypoint, nodeExecutable } = runtimeImage;
   const input = {
     repositoryRoot: fx.repositoryRoot,
     invitation: fx.invitation,
@@ -256,7 +251,6 @@ test('broker review launches through its verified pinned image inside the projec
     model: 'claude-opus-5-5',
     effort: 'high',
     runtimeImage,
-    verifyImage: () => true,
   };
   const contract = buildClaudeReviewerLaunch(input);
   const commandNode = nodeExecutable.replaceAll('\\', '/');

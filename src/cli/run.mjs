@@ -21,7 +21,17 @@ import {
 import { requestGrant } from '../authority/challenge.mjs';
 import { verifyAndConsumeGrant } from '../authority/verify.mjs';
 import { ensureBroker, requestBroker } from '../broker/client.mjs';
-import { inspectOfflineRecoveryCandidates, startupEvidence } from '../broker/registry.mjs';
+import {
+  describeInstalledRuntime,
+  installedRuntimeVersions,
+  isHistoricalRuntimeReference,
+  matchesInstalledRuntime,
+} from '../broker/installed-runtime.mjs';
+import {
+  historicalRuntimeMatchesRegistration,
+  inspectOfflineRecoveryCandidates,
+  startupEvidence,
+} from '../broker/registry.mjs';
 import {
   manualLaunchProvesNonSubmission,
   reserveManualLaunch,
@@ -4527,15 +4537,7 @@ function writeBrokerResult(stream, value) {
 }
 
 function brokerVersions(io) {
-  if (io.brokerVersions) return io.brokerVersions;
-  const packageVersion = JSON.parse(
-    readFileSync(new URL('../../package.json', import.meta.url), 'utf8')
-  ).version;
-  return Object.freeze({
-    package_version: packageVersion,
-    broker_protocol_version: 1,
-    node_major: Number(process.versions.node.split('.')[0]),
-  });
+  return io.brokerVersions ?? installedRuntimeVersions();
 }
 
 function listRegularJson(directory) {
@@ -4677,15 +4679,16 @@ async function brokerCommand(verb, workspace, io) {
     const absent = ['ENOENT', 'ECONNREFUSED', 'APR_BROKER_STALE'].includes(error?.code);
     if (verb === 'status' && absent) return offlineBrokerStatus(project, evidence, error);
     if (verb !== 'reconcile' || !absent) throw error;
-    // Startup authority and the pinned image identify the only runtime allowed
-    // to inspect this review. Broker startup may recover old registrations but
-    // reconciliation never submits or retries a provider launch.
+    // Reconciliation loads sealed review evidence using the executing install.
+    // Historical runtime paths are never used to launch a broker.
     const runtime = (
       io.brokerReconcileRuntime ??
       ((target) => {
         const authority = inspectReviewAuthority(target);
-        const observed = startupEvidence(target, authority.state);
-        return { versions: observed.journal.versions, runtimeImage: observed.journal.runtime };
+        if (!startupEvidence(target, authority.state)) {
+          fail('APR_BROKER_REGISTRATION_RECOVERY_REQUIRED', 'Review has no startup authority.');
+        }
+        return { versions, runtimeImage: describeInstalledRuntime() };
       })
     )(workspace);
     client = await (io.brokerEnsure ?? ensureBroker)({
@@ -4702,6 +4705,38 @@ async function brokerCommand(verb, workspace, io) {
     client.connection?.close?.();
   }
   return brokerProjection(verb, value);
+}
+
+function manualReviewerExecution(repositoryRoot, evidence, options) {
+  const selection = { model: options.model, effort: options.effort };
+  if (!evidence) return selection;
+  const { journal } = evidence;
+  const installed = describeInstalledRuntime();
+  if (matchesInstalledRuntime(journal.runtime, installed))
+    return { ...selection, runtimeImage: installed };
+  const versions = installedRuntimeVersions();
+  const reviewer = journal.descriptor.reviewer;
+  const model = selection.model ?? reviewer.model_id;
+  const effort = selection.effort ?? reviewer.effort;
+  if (
+    isHistoricalRuntimeReference(journal.runtime, repositoryRoot, journal.request_digest) &&
+    historicalRuntimeMatchesRegistration(journal.workspace, journal) &&
+    journal.versions?.package_version === versions.package_version &&
+    journal.versions?.node_major === versions.node_major &&
+    journal.versions?.broker_protocol_version === 1 &&
+    journal.stage === 'manual' &&
+    ['manual', 'resume-only'].includes(journal.descriptor.transport_mode) &&
+    reviewer.selector === 'claude' &&
+    reviewer.model_id === model &&
+    reviewer.effort === effort &&
+    (!journal.provider_operation || journal.provider_operation.status === 'not-submitted')
+  )
+    return { model, effort, runtimeImage: installed };
+  fail(
+    'APR_BROKER_RUNTIME_MISSING',
+    'This review does not have compatible installed reviewer runtime authority.',
+    evidence.recovery.reconciliation_command
+  );
 }
 
 function assertBrokerWorkspace(projectRoot, workspace) {
@@ -5305,23 +5340,12 @@ export async function run(argv, io) {
         current.protocol.startup.runtime?.ownership === 'broker'
           ? startupEvidence(values.workspace, current)
           : null;
+      if (evidence) assertBrokerWorkspace(repositoryRoot, values.workspace);
+      const execution = manualReviewerExecution(repositoryRoot, evidence, parsed.options);
+      const contractInput = { repositoryRoot, invitation, routing, ...execution };
       const baseContract = parsed.options.resume
-        ? buildClaudeReviewerResume({
-            repositoryRoot,
-            invitation,
-            routing,
-            runtimeImage: evidence?.journal.runtime,
-            model: parsed.options.model,
-            effort: parsed.options.effort,
-          })
-        : buildClaudeReviewerLaunch({
-            repositoryRoot,
-            invitation,
-            routing,
-            model: parsed.options.model,
-            effort: parsed.options.effort,
-            runtimeImage: evidence?.journal.runtime,
-          });
+        ? buildClaudeReviewerResume(contractInput)
+        : buildClaudeReviewerLaunch(contractInput);
       const registered = inspectReview(values.workspace).participants.reviewer;
       const configured = loadConfig({ cwd: io.cwd, env: io.env }).config.hosts?.claude?.identity;
       const declared = registered ? registered.identity_source === 'declared' : Boolean(configured);

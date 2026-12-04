@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { renderCommand } from '../cli/help-data.mjs';
-import { verifyRuntimeImage as defaultVerifyRuntimeImage } from '../broker/runtime-image.mjs';
+import { matchesInstalledRuntime } from '../broker/installed-runtime.mjs';
 import { resolveContainedPath } from '../collateral/paths.mjs';
 import { AprError } from '../errors.mjs';
 import { fingerprintSession as defaultFingerprintSession } from '../identity/registry.mjs';
@@ -35,29 +35,23 @@ export function buildClaudeLaunchEnvironment(parentEnvironment = process.env) {
   return environment;
 }
 
-function pinnedPackagePrefix(repositoryRoot, image, verifyImage) {
-  const directory = path.join(repositoryRoot, '.scratch', 'peer-review', 'runtimes');
-  const valid =
-    typeof image?.root === 'string' &&
-    path.isAbsolute(image.root) &&
-    path.dirname(image.root) === directory &&
-    typeof image.nodeExecutable === 'string' &&
-    typeof image.entrypoint === 'string' &&
-    verifyImage(image);
-  if (!valid)
+function installedPackagePrefix(runtime, verifyImage) {
+  if (
+    typeof runtime?.nodeExecutable !== 'string' ||
+    typeof runtime?.entrypoint !== 'string' ||
+    !verifyImage(runtime)
+  )
     throw new AprError(
       'APR_BROKER_RUNTIME_MISSING',
-      'The sealed reviewer runtime is unavailable.',
-      {
-        recovery: 'Preserve the review and restore its exact verified pinned runtime image.',
-      }
+      'The installed reviewer runtime is unavailable.',
+      { recovery: 'Restore the exact installed Peer Review package and Node executable.' }
     );
-  return [image.nodeExecutable, image.entrypoint];
+  return [runtime.nodeExecutable, runtime.entrypoint];
 }
 
-function packageCommand(verb, target, pinnedPrefix = null) {
-  return pinnedPrefix
-    ? [...pinnedPrefix, verb, target]
+function packageCommand(verb, target, installedPrefix = null) {
+  return installedPrefix
+    ? [...installedPrefix, verb, target]
     : [process.execPath, PACKAGE_BIN, verb, target];
 }
 
@@ -211,7 +205,7 @@ function localNpxBinMatches(root, entry) {
   );
 }
 
-// A managed turn uses the pinned package directly. Existing plain commands
+// A managed turn uses the installed package directly. Existing plain commands
 // remain supported; npx aliases are available only with a project-local install.
 // npm is forced offline by the provider environment, so aliases cannot fetch.
 function wakeLaunchers(root) {
@@ -445,7 +439,7 @@ export function buildClaudeReviewerLaunch({
   model,
   effort,
   runtimeImage = null,
-  verifyImage = defaultVerifyRuntimeImage,
+  verifyImage = matchesInstalledRuntime,
 } = {}) {
   let physicalRoot;
   try {
@@ -483,11 +477,9 @@ export function buildClaudeReviewerLaunch({
   const selectedModel = safeIdentifier(model, 'model');
   const selectedEffort = safeIdentifier(effort, 'effort');
   const rule = encodeClaudeEditRule(response.absolute);
-  const pinnedPrefix = runtimeImage
-    ? pinnedPackagePrefix(physicalRoot, runtimeImage, verifyImage)
-    : null;
-  const join = packageCommand('join', resolvedInvitation.absolute, pinnedPrefix);
-  const submit = packageCommand('submit', workspace.absolute, pinnedPrefix);
+  const installedPrefix = runtimeImage ? installedPackagePrefix(runtimeImage, verifyImage) : null;
+  const join = packageCommand('join', resolvedInvitation.absolute, installedPrefix);
+  const submit = packageCommand('submit', workspace.absolute, installedPrefix);
   const joinCommand = renderClaudeBashCommand(join);
   const submitCommand = renderClaudeBashCommand(submit);
   const joinRule = encodeClaudeBashRule(join);

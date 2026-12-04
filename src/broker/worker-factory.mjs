@@ -9,7 +9,7 @@ import { createProviderBridge } from './provider-bridge.mjs';
 import { openParticipantBinding, openParticipantSession } from './participant-binding.mjs';
 import { acquireProviderResource, providerResourceDigest } from './provider-resources.mjs';
 import { startupEvidence } from './registry.mjs';
-import { verifyRuntimeImage } from './runtime-image.mjs';
+import { matchesInstalledRuntime, sameRuntimeReference } from './installed-runtime.mjs';
 import { createReviewWorker } from './worker.mjs';
 import { reconcileReviewerLaunch } from './launch.mjs';
 
@@ -142,7 +142,7 @@ export async function createProductionReviewWorker({
   platform,
   clock,
   adapters = productionProviderAdapters(),
-  verifyImage = verifyRuntimeImage,
+  verifyImage = matchesInstalledRuntime,
   inspect = inspectReviewAuthority,
   inspectStatus = statusReview,
   startup = startupEvidence,
@@ -163,7 +163,7 @@ export async function createProductionReviewWorker({
     registration.project_digest !== project.digest ||
     !verifyImage(runtimeImage)
   )
-    throw failure('Production worker registration or pinned image is invalid.');
+    throw failure('Production worker registration or installed runtime is invalid.');
   const workspace = registration.workspace;
   const inspected = inspect(workspace);
   const state = inspected.state;
@@ -176,7 +176,7 @@ export async function createProductionReviewWorker({
     (journal?.workspace !== undefined && journal.workspace !== workspace) ||
     runtime?.ownership !== 'broker' ||
     runtime?.project_root_digest !== project.digest ||
-    (registration.runtime.digest !== journal.runtime?.digest && journal.runtime !== undefined)
+    (journal.runtime !== undefined && !sameRuntimeReference(registration.runtime, journal.runtime))
   )
     throw failure('Production worker startup authority differs from registration.');
 
@@ -187,9 +187,8 @@ export async function createProductionReviewWorker({
       clock,
       inspectStatus,
     });
-  // A newer broker may inspect an older registered review, but it must never
-  // execute that review under a different pinned runtime image.
-  if (registration.runtime.digest !== runtimeImage.digest) return makeRecoveryWorker();
+  // Historical runtime references establish recovery evidence only.
+  if (!sameRuntimeReference(registration.runtime, runtimeImage)) return makeRecoveryWorker();
   if (
     runtime.transport_mode !== 'automatic-required' ||
     evidence.recovery?.fenced ||

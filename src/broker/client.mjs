@@ -7,7 +7,11 @@ import { spawn } from 'node:child_process';
 import { AprError } from '../errors.mjs';
 import { connectBroker, createFrameDecoder, encodeFrame, validateCommand } from './ipc.mjs';
 import { brokerPaths } from './paths.mjs';
-import { verifyRuntimeImage } from './runtime-image.mjs';
+import {
+  installedBrokerEntrypoint,
+  installedRuntimeVersions,
+  matchesInstalledRuntime,
+} from './installed-runtime.mjs';
 import { startupEvidence } from './registry.mjs';
 import { inspectReviewAuthority, canonicalProjection } from '../protocol/service.mjs';
 import { atomicCreate, withReviewLock } from '../protocol/store.mjs';
@@ -42,6 +46,7 @@ function bootstrapRecord({ project, versions, runtimeImage }) {
     versions: Object.freeze({ ...versions }),
     runtimeImage: Object.freeze({
       root: runtimeImage.root,
+      ...(runtimeImage.entrypoint ? { entrypoint: runtimeImage.entrypoint } : {}),
       nodeExecutable: runtimeImage.nodeExecutable,
       digest: runtimeImage.digest,
     }),
@@ -164,9 +169,9 @@ export async function ensureBroker({ project, versions, runtimeImage, platform }
   ) {
     throw startFailure(null, { reason: 'invalid-startup-input' });
   }
-  const runtimeVerified = platform?.verifyRuntimeImage ?? verifyRuntimeImage;
+  const runtimeVerified = platform?.verifyRuntimeImage ?? matchesInstalledRuntime;
   if (!runtimeVerified(runtimeImage)) {
-    throw startFailure(null, { reason: 'runtime-image-invalid' });
+    throw startFailure(null, { reason: 'installed-runtime-mismatch' });
   }
   const connect = () =>
     typeof platform?.connect === 'function'
@@ -190,7 +195,7 @@ export async function ensureBroker({ project, versions, runtimeImage, platform }
     typeof platform?.createBootstrap === 'function'
       ? platform.createBootstrap({ project, versions, runtimeImage, record })
       : createBootstrap(record, platform);
-  const entrypoint = path.join(runtimeImage.root, 'package', 'bin', 'peer-review-broker.mjs');
+  const entrypoint = installedBrokerEntrypoint();
   const launch = platform?.spawn ?? spawn;
   let child;
   try {
@@ -277,7 +282,7 @@ export async function fenceManualRecovery(workspace, deps = {}) {
             {
               identity: current.project,
               paths: current.paths,
-              versions: evidence.journal.versions,
+              versions: installedRuntimeVersions(),
             },
             current.platform
           );

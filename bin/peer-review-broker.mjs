@@ -11,7 +11,11 @@ import { acquireBrokerOwnership } from '../src/broker/ownership.mjs';
 import { brokerPaths } from '../src/broker/paths.mjs';
 import { platformSecurity } from '../src/broker/platform.mjs';
 import { inspectStartupAuthority, reconcileRegistrations } from '../src/broker/registry.mjs';
-import { verifyRuntimeImage } from '../src/broker/runtime-image.mjs';
+import {
+  installedBrokerEntrypoint,
+  installedRuntimeVersions,
+  matchesInstalledRuntime,
+} from '../src/broker/installed-runtime.mjs';
 import { createAuthenticatedBrokerServer, runBroker } from '../src/broker/service.mjs';
 import { createProductionReviewWorker } from '../src/broker/worker-factory.mjs';
 import { createGitRepository } from '../src/git/repository.mjs';
@@ -75,13 +79,14 @@ export function readBrokerBootstrap(file, { platform = null } = {}) {
     !exact(value, ['project', 'runtimeImage', 'schema', 'versions']) ||
     value.schema !== 'ai-peer-review.broker-bootstrap/v1' ||
     !exact(value.project, ['digest', 'physicalRoot', 'tuple']) ||
-    !exact(value.runtimeImage, ['digest', 'nodeExecutable', 'root']) ||
+    !exact(value.runtimeImage, ['digest', 'entrypoint', 'nodeExecutable', 'root']) ||
     !exact(value.versions, ['broker_protocol_version', 'node_major', 'package_version']) ||
     !/^[a-f0-9]{64}$/.test(value.project.digest ?? '') ||
     !path.isAbsolute(value.project.physicalRoot ?? '') ||
     !/^sha256:[a-f0-9]{64}$/.test(value.runtimeImage.digest ?? '') ||
     !path.isAbsolute(value.runtimeImage.root ?? '') ||
     !path.isAbsolute(value.runtimeImage.nodeExecutable ?? '') ||
+    !path.isAbsolute(value.runtimeImage.entrypoint ?? '') ||
     typeof value.versions.package_version !== 'string' ||
     !value.versions.package_version ||
     !Number.isSafeInteger(value.versions.broker_protocol_version) ||
@@ -107,28 +112,17 @@ function sameIdentity(actual, expected) {
 }
 
 function assertExecutingRuntime(bootstrap) {
-  const packageRoot = path.join(bootstrap.runtimeImage.root, 'package');
-  const expectedEntrypoint = path.join(packageRoot, 'bin', 'peer-review-broker.mjs');
-  let manifest;
-  try {
-    manifest = JSON.parse(readFileSync(path.join(packageRoot, 'package.json'), 'utf8'));
-  } catch (cause) {
-    throw new AprError('APR_BROKER_START_FAILED', 'Pinned package manifest is unavailable.', {
-      recovery: 'Restore the exact immutable runtime image and retry.',
-      cause,
-    });
-  }
+  const versions = installedRuntimeVersions();
   if (
-    realpathSync(fileURLToPath(import.meta.url)) !== realpathSync(expectedEntrypoint) ||
-    realpathSync(process.execPath) !== realpathSync(bootstrap.runtimeImage.nodeExecutable) ||
-    manifest.version !== bootstrap.versions.package_version ||
-    Number(process.versions.node.split('.')[0]) !== bootstrap.versions.node_major
+    !matchesInstalledRuntime(bootstrap.runtimeImage) ||
+    realpathSync(fileURLToPath(import.meta.url)) !== installedBrokerEntrypoint() ||
+    Object.keys(versions).some((field) => versions[field] !== bootstrap.versions[field])
   ) {
     throw new AprError(
       'APR_BROKER_START_FAILED',
       'Executing broker runtime differs from bootstrap.',
       {
-        recovery: 'Launch only the broker and Node executable from the verified pinned image.',
+        recovery: 'Launch the broker from the verified installed Peer Review package and Node.',
       }
     );
   }
@@ -156,13 +150,8 @@ function registrationSnapshotCurrent(store, registrations) {
 
 export async function runBrokerEntrypoint(file) {
   const bootstrap = readBrokerBootstrap(file);
-  if (!verifyRuntimeImage(bootstrap.runtimeImage)) {
-    throw new AprError('APR_BROKER_START_FAILED', 'Pinned broker runtime is incomplete.', {
-      recovery: 'Restore the exact immutable runtime image and retry.',
-    });
-  }
   assertExecutingRuntime(bootstrap);
-  const packageRoot = path.join(bootstrap.runtimeImage.root, 'package');
+  const packageRoot = bootstrap.runtimeImage.root;
   const security = platformSecurity({ root: packageRoot });
   const platform = Object.freeze({ ...security, repository: createGitRepository() });
   const identity = canonicalProjectIdentity({ cwd: bootstrap.project.physicalRoot, platform });

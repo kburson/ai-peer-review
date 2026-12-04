@@ -7,7 +7,6 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
-  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -18,7 +17,6 @@ import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { once } from 'node:events';
-import { protectWindowsRuntime } from '../helpers/windows-offline.mjs';
 import { parseNpmPackOutput, runNpm } from '../helpers/npm-command.mjs';
 import { fixtureStartupDeps, loadLegacyAuthority } from '../helpers/internal-api.mjs';
 import { identity, NOW } from '../helpers/intervention-fixture.mjs';
@@ -48,6 +46,7 @@ async function verifyWindowsBootstrapSecurity(scratch, platform, readBootstrap) 
     },
     runtimeImage: {
       root: path.join(scratch, 'image'),
+      entrypoint: path.join(scratch, 'image/bin/peer-review.mjs'),
       nodeExecutable: process.execPath,
       digest: `sha256:${'b'.repeat(64)}`,
     },
@@ -124,7 +123,7 @@ function projectFixture(scratch) {
   return { root: projectRoot, cleanup() {} };
 }
 
-test('installed release preserves legacy recovery, isolated brokers and pinned runtime closure', async (t) => {
+test('installed release preserves legacy recovery and isolated brokers without runtime copies', async (t) => {
   if (!process.env.APR_RELEASE_TEST_ROOT) {
     mkdirSync(path.join(root, '.scratch/test'), { recursive: true });
     const scratch = realpathSync(mkdtempSync(path.join(root, '.scratch/test/apr-release-')));
@@ -223,7 +222,9 @@ test('installed release preserves legacy recovery, isolated brokers and pinned r
   const { createGitRepository } = await load('src/git/repository.mjs');
   const { brokerPaths } = await load('src/broker/paths.mjs');
   const { connectBroker } = await load('src/broker/ipc.mjs');
-  const { pinRuntimeImage, verifyRuntimeImage } = await load('src/broker/runtime-image.mjs');
+  const { describeInstalledRuntime, installedRuntimeVersions } = await load(
+    'src/broker/installed-runtime.mjs'
+  );
   const publicApi = await load('src/public-api.mjs');
   assert.ok(!Object.keys(publicApi).some((key) => /coordinator|broker/i.test(key)));
   const help = execFileSync(
@@ -306,17 +307,8 @@ test('installed release preserves legacy recovery, isolated brokers and pinned r
   } finally {
     idleEndpoint.close();
   }
-  const image = pinRuntimeImage({
-    packageRoot: installed,
-    nodeExecutable: realpathSync(process.execPath),
-    destination: path.join(scratch, 'image'),
-  });
-  protectWindowsRuntime(image.nodeExecutable);
-  const versions = {
-    package_version: manifest.version,
-    broker_protocol_version: 1,
-    node_major: Number(process.versions.node.split('.')[0]),
-  };
+  const runtime = describeInstalledRuntime();
+  const versions = installedRuntimeVersions();
   const fixtureHome = path.join(scratch, 'provider-home');
   mkdirSync(path.join(fixtureHome, 'Library/Caches'), { recursive: true });
   mkdirSync(path.join(fixtureHome, '.cache'), { recursive: true });
@@ -345,15 +337,11 @@ test('installed release preserves legacy recovery, isolated brokers and pinned r
         }
       : {}),
     APR_FIXTURE_PACKAGE: installed,
-    APR_FIXTURE_IMAGE: JSON.stringify({
-      root: image.root,
-      nodeExecutable: image.nodeExecutable,
-      digest: image.digest,
-    }),
+    APR_FIXTURE_IMAGE: JSON.stringify(runtime),
     APR_FIXTURE_CALLS: path.join(scratch, 'provider-calls.txt'),
     APR_FIXTURE_BROKER_LOG: path.join(scratch, 'automatic-broker.log'),
     APR_FIXTURE_RESTART_SIMULATION: '1',
-    APR_OFFLINE_WINDOWS_NODES: JSON.stringify([process.execPath, image.nodeExecutable]),
+    APR_OFFLINE_WINDOWS_NODES: JSON.stringify([process.execPath]),
     APR_PROVIDER_DEADLINE_MS: String(Date.now() + 90_000),
   };
   assert.ok(
@@ -429,7 +417,7 @@ test('installed release preserves legacy recovery, isolated brokers and pinned r
       client = await clientApi.ensureBroker({
         project,
         versions,
-        runtimeImage: image,
+        runtimeImage: runtime,
         platform,
       });
     } catch (error) {
@@ -484,7 +472,7 @@ test('installed release preserves legacy recovery, isolated brokers and pinned r
       reviewId: 'release-xpr',
       now: NOW,
     },
-    { adapters: fixtureStartupDeps.adapters, pinRuntimeImage: () => image }
+    { adapters: fixtureStartupDeps.adapters }
   );
   assert.equal(started.state, 'awaiting-reviewer');
   live[0].workspace = started.paths.workspace;
@@ -512,58 +500,11 @@ test('installed release preserves legacy recovery, isolated brokers and pinned r
       assurance: 'runtime',
     },
   });
-  renameSync(path.join(host, 'node_modules'), path.join(host, 'replaced-node_modules'));
-  assert.equal(verifyRuntimeImage(image), true);
-  const execution = `
-    import { createRequire } from 'node:module';
-    import { realpathSync } from 'node:fs';
-    import path from 'node:path';
-    const imagePackage = realpathSync(process.cwd());
-    function resolveInside(consumer, specifier) {
-      const resolved = realpathSync(createRequire(consumer).resolve(specifier));
-      const relative = path.relative(imagePackage, resolved);
-      if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative))
-        throw new Error('APR_TEST_RUNTIME_DEPENDENCY_ESCAPE: ' + specifier + ' -> ' + resolved);
-      return resolved;
-    }
-    const sdk = resolveInside(new URL('./src/mcp/server.mjs', import.meta.url), '@modelcontextprotocol/sdk/server/mcp.js');
-    const zod = resolveInside(sdk, 'zod');
-    await import('./src/mcp/server.mjs');
-    const { platformSecurity } = await import('./src/broker/platform.mjs');
-    console.log(JSON.stringify({ sdk, zod, user: platformSecurity().userId() }));
-  `;
-  const observed = JSON.parse(
-    execFileSync(image.nodeExecutable, ['--input-type=module', '--eval', execution], {
-      cwd: path.join(image.root, 'package'),
-      encoding: 'utf8',
-    })
+  const journal = JSON.parse(
+    readFileSync(path.join(started.paths.workspace, 'startup-request.json'))
   );
-  assert.ok(observed.user);
-  for (const [name, directory] of [
-    ['sdk', '@modelcontextprotocol/sdk'],
-    ['zod', 'zod'],
-  ]) {
-    const dependencyRoot = path.join(image.root, 'package/node_modules', directory);
-    const relative = path.relative(realpathSync(dependencyRoot), observed[name]);
-    assert.ok(relative && !relative.startsWith('..') && !path.isAbsolute(relative), name);
-    const withheld = path.join(scratch, `withheld-image-${name}`);
-    renameSync(dependencyRoot, withheld);
-    try {
-      assert.throws(
-        () =>
-          execFileSync(image.nodeExecutable, ['--input-type=module', '--eval', execution], {
-            cwd: path.join(image.root, 'package'),
-            encoding: 'utf8',
-            stdio: 'pipe',
-          }),
-        (error) => error.status !== 0 && /APR_TEST_RUNTIME_DEPENDENCY_ESCAPE/.test(error.stderr),
-        `missing image ${name} must reject checkout fallback`
-      );
-    } finally {
-      renameSync(withheld, dependencyRoot);
-    }
-  }
-  assert.equal(verifyRuntimeImage(image), true);
+  assert.deepEqual(journal.runtime, runtime);
+  assert.equal(existsSync(path.join(projects[0].root, '.scratch/peer-review/runtimes')), false);
   const stillLive = await connectBroker(
     { identity: live[1].project, paths: live[1].paths, versions },
     platform

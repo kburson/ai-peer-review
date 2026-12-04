@@ -92,7 +92,7 @@ export async function verifyInstalledLaunchRestart({
         package_version: JSON.parse(
           readFileSync(path.join(process.env.APR_FIXTURE_PACKAGE, 'package.json'), 'utf8')
         ).version,
-        broker_protocol_version: 1,
+        broker_protocol_version: 2,
         node_major: Number(process.versions.node.split('.')[0]),
       },
     });

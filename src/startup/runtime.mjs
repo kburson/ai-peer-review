@@ -3,13 +3,16 @@ import { PROVIDERS } from '../providers/registry.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { canonicalProjectIdentity } from '../broker/identity.mjs';
 import { ensureBroker, requestBroker } from '../broker/client.mjs';
 import { registerReview, readStartupJournal, startupEvidence } from '../broker/registry.mjs';
 import { recordParticipantBinding } from '../broker/participant-binding.mjs';
 import { platformSecurity } from '../broker/platform.mjs';
-import { pinRuntimeImage, verifyRuntimeImage } from '../broker/runtime-image.mjs';
+import {
+  describeInstalledRuntime,
+  installedRuntimeVersions,
+  sameRuntimeReference,
+} from '../broker/installed-runtime.mjs';
 import { createGitRepository } from '../git/repository.mjs';
 import { loadConfig } from '../config/load.mjs';
 import { canonicalProjection, inspectReview } from '../protocol/service.mjs';
@@ -19,7 +22,6 @@ import { productionProviderAdapters } from '../providers/registry.mjs';
 import { resolveSelection } from './selection.mjs';
 import { initializeManualLaunchHistory } from '../provider/manual-launch-ledger.mjs';
 
-const packageRoot = fileURLToPath(new URL('../..', import.meta.url));
 const preparedRequests = new WeakMap();
 const DEFINITELY_NOT_SUBMITTED_ERRORS = new Set([
   'APR_PROVIDER_QUOTA',
@@ -136,6 +138,18 @@ export async function prepareStartup(input, deps = {}) {
     throw new AprError('APR_OUTPUT_COLLISION', 'A different startup request owns this workspace.', {
       recovery: `Preserve ${journalFile} and reconcile the exact request.`,
     });
+  const needsBroker =
+    runtime.ownership === 'broker' &&
+    (!prior || !['manual', 'launched', 'launch-pending', 'outcome-unknown'].includes(prior.stage));
+  if (runtime.ownership === 'broker') {
+    image = prior?.runtime ?? describeInstalledRuntime();
+    versions = prior?.versions ?? installedRuntimeVersions();
+    if (needsBroker && prior && !sameRuntimeReference(image, describeInstalledRuntime()))
+      throw new AprError('APR_BROKER_RUNTIME_MISSING', 'The reserved runtime is unavailable.', {
+        recovery:
+          'Preserve the startup journal and reconcile the review before restarting an interrupted historical startup.',
+      });
+  }
   if (prior?.stage === 'reserved' && preflight.existing) {
     // Existing exact event authority may predate its derived reservations after
     // an interrupted create. Repair that owned transaction before broker reload.
@@ -149,37 +163,13 @@ export async function prepareStartup(input, deps = {}) {
       })
     );
   }
-  if (runtime.ownership === 'broker') {
-    image =
-      prior?.runtime ??
-      (deps.pinRuntimeImage ?? pinRuntimeImage)({
-        packageRoot,
-        nodeExecutable: realpathSync(process.execPath),
-        destination: path.join(root, '.scratch', 'peer-review', 'runtimes', requestDigest),
-      });
-    versions = prior?.versions ?? {
-      package_version: JSON.parse(
-        readFileSync(path.join(image.root, 'package/package.json'), 'utf8')
-      ).version,
-      broker_protocol_version: 1,
-      node_major: Number(process.versions.node.split('.')[0]),
-    };
-    if (
-      !prior ||
-      !['manual', 'launched', 'launch-pending', 'outcome-unknown'].includes(prior.stage)
-    ) {
-      if (prior && !verifyRuntimeImage(image))
-        throw new AprError('APR_BROKER_RUNTIME_MISSING', 'The reserved runtime is unavailable.', {
-          recovery: `Restore the exact runtime at ${image.root}.`,
-        });
-      broker = await (deps.ensureBroker ?? ensureBroker)({
-        project,
-        runtimeImage: image,
-        versions,
-        platform: brokerPlatform,
-      });
-    }
-  }
+  if (needsBroker)
+    broker = await (deps.ensureBroker ?? ensureBroker)({
+      project,
+      runtimeImage: image,
+      versions,
+      platform: brokerPlatform,
+    });
   const prepared = Object.freeze({
     artifact: preflight.artifact,
     selection,

@@ -155,7 +155,7 @@ if (initial) {
     pathToFileURL(path.join(installed, 'src/cli/help-data.mjs'))
   );
   const image = JSON.parse(process.env.APR_FIXTURE_IMAGE);
-  const pinned = [image.nodeExecutable, path.join(image.root, 'package/bin/peer-review.mjs')];
+  const pinned = [image.nodeExecutable, image.entrypoint];
   const runPinned = (argv) =>
     execFileSync(pinned[0], [pinned[1], ...argv], {
       cwd: root,

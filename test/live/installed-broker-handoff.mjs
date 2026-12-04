@@ -3,7 +3,7 @@ import { withoutProviderIdentity } from '../../src/provider/preflight.mjs';
 // Opt-in release gate. Provider output stays in a private disposable directory.
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -136,12 +136,10 @@ async function run() {
     await load('src/broker/client.mjs');
   requestBroker = installedRequestBroker;
   const { createGitRepository } = await load('src/git/repository.mjs');
-  const { pinRuntimeImage } = await load('src/broker/runtime-image.mjs');
-  const runtimeImage = pinRuntimeImage({
-    packageRoot: realpathSync(installed),
-    nodeExecutable: realpathSync(process.execPath),
-    destination: path.join(scratch, 'runtime-image'),
-  });
+  const { describeInstalledRuntime, installedRuntimeVersions } = await load(
+    'src/broker/installed-runtime.mjs'
+  );
+  const runtimeImage = describeInstalledRuntime();
   const platform = {
     ...platformSecurity(),
     repository: createGitRepository(),
@@ -171,12 +169,7 @@ async function run() {
     project,
     platform,
     runtimeImage,
-    versions: {
-      package_version: JSON.parse(readFileSync(path.join(installed, 'package.json'), 'utf8'))
-        .version,
-      broker_protocol_version: 1,
-      node_major: Number(process.versions.node.split('.')[0]),
-    },
+    versions: installedRuntimeVersions(),
   });
   if (ownedBrokers.length !== 1)
     throw Object.assign(new Error('Disposable broker was not launched by this harness.'), {
