@@ -1,9 +1,7 @@
 // Test-only access to mutation surfaces that are intentionally excluded from
 // the package's bounded public adapter API.
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { realpathSync } from 'node:fs';
 import path from 'node:path';
-import { pinRuntimeImage } from '../../src/broker/runtime-image.mjs';
 import { createHash } from 'node:crypto';
 import { event } from './review-fixture.mjs';
 import { canonicalProjection } from '../helpers/protocol-api.mjs';
@@ -73,34 +71,6 @@ export function fixtureObservation(
   return { provider, host, model_id: model, effort, adapter_version: 'fixture-v1', assurance };
 }
 
-let fixtureSource;
-function fixtureRuntimeImage({ destination } = {}) {
-  if (!fixtureSource) {
-    const root = realpathSync(mkdtempSync(path.join(tmpdir(), 'apr-startup-image-')));
-    process.once('exit', () => rmSync(root, { recursive: true, force: true }));
-    const packageRoot = path.join(root, 'source');
-    const native = path.join(packageRoot, 'native/broker-security/build/Release');
-    mkdirSync(native, { recursive: true });
-    writeFileSync(
-      path.join(packageRoot, 'package.json'),
-      JSON.stringify({
-        name: 'fixture-runtime',
-        version: '9.8.7-fixture',
-        bin: { 'peer-review': './cli.mjs' },
-        files: ['cli.mjs'],
-      })
-    );
-    writeFileSync(path.join(packageRoot, 'cli.mjs'), '// inert fixture runtime\n');
-    writeFileSync(path.join(native, 'broker_security.node'), 'fixture');
-    writeFileSync(path.join(native, 'build-identity.json'), '{}');
-    const nodeExecutable = path.join(root, 'node-fixture');
-    writeFileSync(nodeExecutable, 'fixture executable');
-    chmodSync(nodeExecutable, 0o755);
-    fixtureSource = { packageRoot, nodeExecutable };
-  }
-  return pinRuntimeImage({ ...fixtureSource, destination });
-}
-
 export const fixtureStartupDeps = {
   adapters: Object.fromEntries(
     [
@@ -131,7 +101,6 @@ export const fixtureStartupDeps = {
       },
     ])
   ),
-  pinRuntimeImage: fixtureRuntimeImage,
   ensureBroker: async () => ({ request: async () => ({ status: 'recovery-only' }), close() {} }),
 };
 

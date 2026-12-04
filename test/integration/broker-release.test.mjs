@@ -20,7 +20,6 @@ import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { once } from 'node:events';
-import { protectWindowsRuntime } from '../helpers/windows-offline.mjs';
 import { parseNpmPackOutput, runNpm, runRuntimePack } from '../helpers/npm-command.mjs';
 import { fixtureStartupDeps, loadLegacyAuthority } from '../helpers/internal-api.mjs';
 import { identity, NOW } from '../helpers/intervention-fixture.mjs';
@@ -304,7 +303,9 @@ test('installed release preserves legacy evidence, current broker execution and 
   const { createGitRepository } = await load('src/git/repository.mjs');
   const { brokerPaths } = await load('src/broker/paths.mjs');
   const { connectBroker } = await load('src/broker/ipc.mjs');
-  const { pinRuntimeImage, verifyRuntimeImage } = await load('src/broker/runtime-image.mjs');
+  const { describeInstalledRuntime, matchesInstalledRuntime } = await load(
+    'src/broker/installed-runtime.mjs'
+  );
   const help = execFileSync(
     process.execPath,
     [path.join(installed, 'bin/peer-review.mjs'), 'help', '--all'],
@@ -453,12 +454,7 @@ test('installed release preserves legacy evidence, current broker execution and 
   };
   verifyUnsupportedPreservation(legacy.paths.workspace);
   await api.resumeReview(legacy.paths.workspace);
-  const image = pinRuntimeImage({
-    packageRoot: installed,
-    nodeExecutable: realpathSync(process.execPath),
-    destination: path.join(scratch, 'image'),
-  });
-  protectWindowsRuntime(image.nodeExecutable);
+  const installedRuntime = describeInstalledRuntime();
   const versions = {
     package_version: manifest.version,
     broker_protocol_version: 1,
@@ -493,21 +489,12 @@ test('installed release preserves legacy evidence, current broker execution and 
       : {}),
     APR_FIXTURE_PACKAGE: installed,
     APR_FIXTURE_ACCOUNT_HOME: fixtureHome,
-    APR_FIXTURE_IMAGE: JSON.stringify({
-      root: image.root,
-      nodeExecutable: image.nodeExecutable,
-      digest: image.digest,
-    }),
     APR_FIXTURE_CALLS: path.join(scratch, 'provider-calls.txt'),
     APR_FIXTURE_BROKER_LOG: path.join(scratch, 'automatic-broker.log'),
     APR_FIXTURE_TIMING_LOG: path.join(scratch, 'runtime-timing.jsonl'),
     APR_FIXTURE_RESTART_SIMULATION: '1',
-    APR_OFFLINE_WINDOWS_NODES: JSON.stringify([process.execPath, image.nodeExecutable]),
+    APR_OFFLINE_WINDOWS_NODES: JSON.stringify([process.execPath]),
   };
-  assert.ok(
-    Buffer.byteLength(scenarioEnv.APR_FIXTURE_IMAGE) < 4096,
-    'subprocess environment carries only the compact runtime descriptor'
-  );
   try {
     const automatic = await promisify(execFile)(
       process.execPath,
@@ -642,7 +629,6 @@ test('installed release preserves legacy evidence, current broker execution and 
       client = await clientApi.ensureBroker({
         project,
         versions,
-        runtimeImage: image,
         platform,
       });
     } catch (error) {
@@ -698,9 +684,11 @@ test('installed release preserves legacy evidence, current broker execution and 
       reviewId: 'release-xpr',
       now: NOW,
     },
-    { adapters: fixtureStartupDeps.adapters, pinRuntimeImage: () => image }
+    { adapters: fixtureStartupDeps.adapters }
   );
   assert.equal(started.state, 'awaiting-reviewer');
+  assert.equal(existsSync(path.join(projects[0].root, '.scratch/peer-review/runtimes')), false);
+  assert.equal(existsSync(path.join(host, '.scratch/peer-review/runtimes')), false);
   live[0].workspace = started.paths.workspace;
   const { participantIdentity } = await load('src/identity/registry.mjs');
   await api.joinReview({
@@ -726,20 +714,20 @@ test('installed release preserves legacy evidence, current broker execution and 
       assurance: 'runtime',
     },
   });
-  // The runner is global. A foreign consumer dependency tree remains irrelevant
-  // to the immutable broker image, including when the consumer replaces it.
+  // The selected installation resolves its own dependencies even when the
+  // consumer replaces its dependency tree.
   mkdirSync(path.join(host, 'node_modules'), { recursive: true });
   writeFileSync(path.join(host, 'node_modules', 'foreign.txt'), 'consumer dependency');
   renameSync(path.join(host, 'node_modules'), path.join(host, 'replaced-node_modules'));
-  assert.equal(verifyRuntimeImage(image), true);
+  assert.equal(matchesInstalledRuntime(installedRuntime), true);
   const execution = `
     import { createRequire } from 'node:module';
     import { realpathSync } from 'node:fs';
     import path from 'node:path';
-    const imagePackage = realpathSync(process.cwd());
+    const packageRoot = realpathSync(process.cwd());
     function resolveInside(consumer, specifier) {
       const resolved = realpathSync(createRequire(consumer).resolve(specifier));
-      const relative = path.relative(imagePackage, resolved);
+      const relative = path.relative(packageRoot, resolved);
       if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative))
         throw new Error('APR_TEST_RUNTIME_DEPENDENCY_ESCAPE: ' + specifier + ' -> ' + resolved);
       return resolved;
@@ -751,8 +739,8 @@ test('installed release preserves legacy evidence, current broker execution and 
     console.log(JSON.stringify({ sdk, zod, user: platformSecurity().userId() }));
   `;
   const observed = JSON.parse(
-    execFileSync(image.nodeExecutable, ['--input-type=module', '--eval', execution], {
-      cwd: path.join(image.root, 'package'),
+    execFileSync(installedRuntime.nodeExecutable, ['--input-type=module', '--eval', execution], {
+      cwd: installed,
       encoding: 'utf8',
     })
   );
@@ -761,34 +749,37 @@ test('installed release preserves legacy evidence, current broker execution and 
     ['sdk', '@modelcontextprotocol/sdk'],
     ['zod', 'zod'],
   ]) {
-    const dependencyRoot = path.join(image.root, 'package/node_modules', directory);
+    const dependencyRoot = path.join(installed, 'node_modules', directory);
     const relative = path.relative(realpathSync(dependencyRoot), observed[name]);
     assert.ok(relative && !relative.startsWith('..') && !path.isAbsolute(relative), name);
-    const withheld = path.join(scratch, `withheld-image-${name}`);
+    const withheld = path.join(scratch, `withheld-installed-${name}`);
     renameSync(dependencyRoot, withheld);
     try {
       assert.throws(
         () =>
-          execFileSync(image.nodeExecutable, ['--input-type=module', '--eval', execution], {
-            cwd: path.join(image.root, 'package'),
-            encoding: 'utf8',
-            stdio: 'pipe',
-          }),
+          execFileSync(
+            installedRuntime.nodeExecutable,
+            ['--input-type=module', '--eval', execution],
+            {
+              cwd: installed,
+              encoding: 'utf8',
+              stdio: 'pipe',
+            }
+          ),
         (error) => error.status !== 0 && /APR_TEST_RUNTIME_DEPENDENCY_ESCAPE/.test(error.stderr),
-        `missing image ${name} must reject checkout fallback`
+        `missing installed ${name} must reject checkout fallback`
       );
     } finally {
       renameSync(withheld, dependencyRoot);
     }
   }
-  assert.equal(verifyRuntimeImage(image), true);
+  assert.equal(matchesInstalledRuntime(installedRuntime), true);
   // An empty broker legitimately idles out while the other clone's installed
   // operations run. Reacquire through the normal lifecycle after long checks.
   phase('empty-clone-reacquire');
   const currentBroker = await clientApi.ensureBroker({
     project: live[1].project,
     versions,
-    runtimeImage: image,
     platform,
   });
   live[1].client = currentBroker;

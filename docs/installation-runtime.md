@@ -66,8 +66,11 @@ files. The selection records locators, so unchanged paths need no version-pin
 edit. A relocated global package or Node executable requires one explicit
 register-runtime --update --dry-run, then register-runtime --update. Existing
 processes fence changed bytes; use a fresh invocation of the current installation.
-Historical runtime images remain evidence. Supported collateral can continue;
-unsupported collateral remains intact and read-only.
+The broker uses the selected installed package and Node executable directly.
+Each broker-backed review records a runtime fingerprint alongside its startup
+evidence. Review worktrees do not store copies of the package or Node.
+Existing review evidence remains in its original location. If a runtime change
+prevents resumption, preserve the old review and start a fresh sequence.
 
 ## Preserved obsolete reviews during migration
 

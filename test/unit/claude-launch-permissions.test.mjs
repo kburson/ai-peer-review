@@ -239,16 +239,13 @@ test('unsealed PATH aliases never replace the package command', (t) => {
   assert.match(claudeJoinCommand(unsafe), /peer-review\.mjs join /);
 });
 
-test('broker reviewer commands use current code while retaining verified image evidence', (t) => {
+test('broker reviewer commands use the installation after the historical snapshot is removed', (t) => {
   const fx = fixture('claude pinned image ');
   t.after(fx.cleanup);
-  const root = path.join(fx.repositoryRoot, '.scratch', 'peer-review', 'runtimes', 'image');
+  const requestDigest = 'b'.repeat(64);
+  const root = path.join(fx.repositoryRoot, '.scratch', 'peer-review', 'runtimes', requestDigest);
   const nodeExecutable = path.join(root, 'node', 'node');
   const entrypoint = path.join(root, 'package', 'bin', 'peer-review.mjs');
-  mkdirSync(path.dirname(nodeExecutable), { recursive: true });
-  mkdirSync(path.dirname(entrypoint), { recursive: true });
-  writeFileSync(nodeExecutable, 'node');
-  writeFileSync(entrypoint, 'cli');
   const runtimeImage = { root, nodeExecutable, entrypoint, digest: `sha256:${'a'.repeat(64)}` };
   const input = {
     repositoryRoot: fx.repositoryRoot,
@@ -257,7 +254,7 @@ test('broker reviewer commands use current code while retaining verified image e
     model: 'claude-opus-5-5',
     effort: 'high',
     runtimeImage,
-    verifyImage: () => true,
+    requestDigest,
   };
   const contract = buildClaudeReviewerLaunch(input);
   const commandNode = process.execPath.replaceAll('\\', '/');
@@ -271,7 +268,7 @@ test('broker reviewer commands use current code while retaining verified image e
   assert.ok(contract.submit_command.includes(commandEntrypoint));
   assert.ok(contract.submit_command.includes(' submit '));
   assert.equal(contract.permissions.allow[3], `Bash(${claudeJoinCommand(contract)})`);
-  assert.throws(() => buildClaudeReviewerLaunch({ ...input, verifyImage: () => false }), {
+  assert.throws(() => buildClaudeReviewerLaunch({ ...input, requestDigest: 'c'.repeat(64) }), {
     code: 'APR_BROKER_RUNTIME_MISSING',
   });
   assert.throws(

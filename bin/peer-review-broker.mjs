@@ -18,7 +18,10 @@ import { acquireBrokerOwnership } from '../src/broker/ownership.mjs';
 import { brokerPaths } from '../src/broker/paths.mjs';
 import { platformSecurity } from '../src/broker/platform.mjs';
 import { inspectStartupAuthority, reconcileRegistrations } from '../src/broker/registry.mjs';
-import { verifyRuntimeImage } from '../src/broker/runtime-image.mjs';
+import {
+  describeInstalledRuntime,
+  matchesInstalledRuntime,
+} from '../src/broker/installed-runtime.mjs';
 import { createAuthenticatedBrokerServer, runBroker } from '../src/broker/service.mjs';
 import { createProductionReviewWorker } from '../src/broker/worker-factory.mjs';
 import { withOperationAuthority, performOperationEffect } from '../src/startup/authority-fence.mjs';
@@ -148,8 +151,7 @@ async function assertExecutingRuntime(bootstrap) {
       'APR_RUNTIME_CHANGED',
       'Broker bootstrap does not identify the executing current installation.',
       {
-        recovery:
-          'Start a fresh broker with the current selected global installation; retain old images as evidence.',
+        recovery: 'Start a fresh broker with the current selected global installation.',
       }
     );
   const observation = await assertSelectedRuntime();
@@ -197,10 +199,15 @@ export async function runBrokerEntrypoint(file) {
     { operation: 'broker.start', cwd: bootstrap.project.physicalRoot },
     async (fence) => {
       const runtimeObservation = await assertExecutingRuntime(bootstrap);
-      if (!verifyRuntimeImage(bootstrap.runtimeImage)) {
-        throw new AprError('APR_BROKER_START_FAILED', 'Pinned broker runtime is incomplete.', {
-          recovery: 'Restore the exact immutable runtime image and retry.',
-        });
+      const installedRuntime = describeInstalledRuntime();
+      if (!matchesInstalledRuntime(bootstrap.runtimeImage, installedRuntime)) {
+        throw new AprError(
+          'APR_RUNTIME_CHANGED',
+          'The broker installation changed during startup.',
+          {
+            recovery: 'Start a fresh broker with the current selected global installation.',
+          }
+        );
       }
       const packageRoot = runtimeObservation.packageRoot;
       const security = platformSecurity({ root: packageRoot });
@@ -275,7 +282,7 @@ export async function runBrokerEntrypoint(file) {
           createProductionReviewWorker({
             registration,
             project: identity,
-            runtimeImage: bootstrap.runtimeImage,
+            runtimeImage: installedRuntime,
             owner,
             platform,
             clock: {

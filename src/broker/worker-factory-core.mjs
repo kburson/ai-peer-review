@@ -28,7 +28,11 @@ import {
 
 import { startupEvidence } from './registry.mjs';
 
-import { verifyRuntimeImage } from './runtime-image.mjs';
+import {
+  isHistoricalRuntimeReference,
+  matchesInstalledRuntime,
+  sameRuntimeReference,
+} from './installed-runtime.mjs';
 
 import { createReviewWorker } from './worker.mjs';
 
@@ -207,7 +211,7 @@ export function createProductionWorkerOperations({ performCurrentOperationEffect
     platform,
     clock,
     adapters = productionProviderAdapters(),
-    verifyImage = verifyRuntimeImage,
+    verifyImage = matchesInstalledRuntime,
     inspect = inspectReviewAuthority,
     inspectStatus = statusReview,
     startup = startupEvidence,
@@ -228,7 +232,7 @@ export function createProductionWorkerOperations({ performCurrentOperationEffect
       registration.project_digest !== project.digest ||
       !verifyImage(runtimeImage)
     )
-      throw failure('Production worker registration or pinned image is invalid.');
+      throw failure('Production worker registration or installed runtime is invalid.');
     const workspace = registration.workspace;
     const inspected = inspect(workspace);
     const state = inspected.state;
@@ -241,7 +245,8 @@ export function createProductionWorkerOperations({ performCurrentOperationEffect
       (journal?.workspace !== undefined && journal.workspace !== workspace) ||
       runtime?.ownership !== 'broker' ||
       runtime?.project_root_digest !== project.digest ||
-      (registration.runtime.digest !== journal.runtime?.digest && journal.runtime !== undefined)
+      (journal.runtime !== undefined &&
+        !sameRuntimeReference(registration.runtime, journal.runtime))
     )
       throw failure('Production worker startup authority differs from registration.');
 
@@ -252,11 +257,17 @@ export function createProductionWorkerOperations({ performCurrentOperationEffect
         clock,
         inspectStatus,
       });
-    // Historical image equality is provenance, not executable selection.
-    // The supported authority parser and exact journal/registration checks above
-    // remain mandatory before current adapters may continue the review.
+    // Legacy images are provenance only. A changed installed runtime must not
+    // replay automatic provider work for a review that referenced its predecessor.
     if (
       runtime.transport_mode !== 'automatic-required' ||
+      (journal.runtime !== undefined &&
+        !matchesInstalledRuntime(registration.runtime, runtimeImage) &&
+        !isHistoricalRuntimeReference(
+          registration.runtime,
+          project.physicalRoot,
+          journal.request_digest
+        )) ||
       evidence.recovery?.fenced ||
       evidence.recovery?.suspending ||
       !['registered', 'launch-pending', 'launched', 'outcome-unknown'].includes(journal.stage)

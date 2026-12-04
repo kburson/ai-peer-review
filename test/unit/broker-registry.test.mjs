@@ -545,7 +545,7 @@ test('reconcileRegistrations preserves exact live authority and fences missing o
       store: value.store,
       inspectAuthority: async () => ({ status: 'active' }),
     }),
-    (error) => error.code === 'APR_BROKER_RUNTIME_MISSING'
+    (error) => error.code === 'APR_BROKER_REGISTRATION_RECOVERY_REQUIRED'
   );
 });
 

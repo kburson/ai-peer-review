@@ -18,7 +18,7 @@ import { connectBroker, createFrameDecoder, encodeFrame, validateCommand } from 
 
 import { brokerPaths } from './paths.mjs';
 
-import { verifyRuntimeImage } from './runtime-image.mjs';
+import { describeInstalledRuntime, matchesInstalledRuntime } from './installed-runtime.mjs';
 
 import { startupEvidence } from './registry.mjs';
 
@@ -220,7 +220,7 @@ export function createBrokerClientOperations({
   }
 
   async function ensureBroker(
-    { project, versions, runtimeImage, platform } = {},
+    { project, versions, runtimeImage = describeInstalledRuntime(), platform } = {},
     acquisitionDeadline = Infinity
   ) {
     const deadline = Math.min(performance.now() + 120_000, acquisitionDeadline);
@@ -238,9 +238,9 @@ export function createBrokerClientOperations({
       broker_protocol_version: 1,
       node_major: Number(process.versions.node.split('.')[0]),
     };
-    const runtimeVerified = platform?.verifyRuntimeImage ?? verifyRuntimeImage;
+    const runtimeVerified = platform?.verifyRuntimeImage ?? matchesInstalledRuntime;
     if (!runtimeVerified(runtimeImage)) {
-      throw startFailure(null, { reason: 'runtime-image-invalid' });
+      throw startFailure(null, { reason: 'installed-runtime-changed' });
     }
     const connect = async () => {
       if (performance.now() >= deadline)

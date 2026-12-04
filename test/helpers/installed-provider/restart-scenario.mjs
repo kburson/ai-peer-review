@@ -99,7 +99,6 @@ export async function verifyInstalledLaunchRestart({
     client = await ensureBroker({
       project,
       platform,
-      runtimeImage: JSON.parse(process.env.APR_FIXTURE_IMAGE),
       versions: {
         package_version: JSON.parse(
           readFileSync(path.join(process.env.APR_FIXTURE_PACKAGE, 'package.json'), 'utf8')

@@ -4793,23 +4793,21 @@ export function createReviewOperations({
       const absent = ['ENOENT', 'ECONNREFUSED', 'APR_BROKER_STALE'].includes(error?.code);
       if (verb === 'status' && absent) return offlineBrokerStatus(project, evidence, error);
       if (verb !== 'reconcile' || !absent) throw error;
-      // Startup authority and the pinned image identify the only runtime allowed
-      // to inspect this review. Broker startup may recover old registrations but
-      // reconciliation never submits or retries a provider launch.
-      const runtime = (
-        io.brokerReconcileRuntime ??
+      // Inspect the target before restarting the broker with the selected installation.
+      // Reconciliation never submits or retries a provider launch.
+      (
+        io.inspectBrokerReconcileTarget ??
         ((target) => {
           const authority = inspectReviewAuthority(target);
-          const observed = startupEvidence(target, authority.state);
-          return { versions: observed.journal.versions, runtimeImage: observed.journal.runtime };
+          if (!startupEvidence(target, authority.state))
+            fail(
+              'APR_BROKER_REGISTRATION_RECOVERY_REQUIRED',
+              'The review has no broker startup evidence.',
+              'Preserve the existing review evidence and start a new review sequence.'
+            );
         })
       )(workspace);
-      client = await (io.brokerEnsure ?? ensureBroker)({
-        project,
-        versions: runtime.versions,
-        runtimeImage: runtime.runtimeImage,
-        platform: security,
-      });
+      client = await (io.brokerEnsure ?? ensureBroker)({ project, versions, platform: security });
     }
     let value;
     try {
@@ -5410,6 +5408,7 @@ export function createReviewOperations({
               invitation,
               routing,
               runtimeImage: evidence?.journal.runtime,
+              requestDigest: evidence?.journal.request_digest,
             })
           : buildClaudeReviewerLaunch({
               repositoryRoot,
@@ -5418,6 +5417,7 @@ export function createReviewOperations({
               model: parsed.options.model,
               effort: parsed.options.effort,
               runtimeImage: evidence?.journal.runtime,
+              requestDigest: evidence?.journal.request_digest,
             });
         const registered = inspectReview(values.workspace).participants.reviewer;
         const configured = loadConfig({ cwd: io.cwd, env: io.env }).config.hosts?.claude?.identity;
