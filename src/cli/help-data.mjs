@@ -229,10 +229,10 @@ const EFFECTS = Object.freeze({
     'Apply verifies every destination digest before source removal and writes a relocation receipt.',
   ],
   broker: [
-    'Status reports live or offline recovery evidence; reconcile can restart the exact pinned broker when discovery is missing.',
+    'Status reports live or offline recovery evidence; reconcile can start the broker from the selected installation when discovery is missing.',
     'Offline candidate ranking uses verified authority and authenticated chronology; each candidate carries its own exact reconcile command, while unverifiable records are retained without a command.',
     'Ambiguous launch outcomes remain unresolved until exact provider observation; reconcile never replays the launch.',
-    'A prior review pinned to another runtime remains recovery-only under the current broker; suspend fences exactly one review.',
+    'If an unfinished review cannot continue with the installed runtime, retain its evidence and start a new review. Suspend fences exactly one review.',
     'Stop refuses runnable or unreconciled work and addresses only the authenticated instance.',
     'Socket access denied requires approved host execution by the same participant session; copying another session ID into a parent process does not establish identity.',
   ],

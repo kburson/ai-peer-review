@@ -5,7 +5,6 @@ import { createHash } from 'node:crypto';
 import { AprError } from '../errors.mjs';
 import { authorityGit, discoverAuthorityRepository } from '../git/repository.mjs';
 import { inspectReviewAuthority } from '../protocol/service.mjs';
-import { verifyRuntimeImage } from '../broker/runtime-image.mjs';
 import { startupEvidence, readStartupJournal } from '../broker/registry.mjs';
 import { findReviewPreservation, readReviewPreservation } from './review-history.mjs';
 const observations = new WeakSet();
@@ -211,17 +210,9 @@ export function inspectPrimaryReviewInventory(commonDir, primaryRoot) {
         inspectHookStore(file, entry.name.split('-')[0]);
         continue;
       }
-      if (entry.name === 'runtimes') {
-        const names = readdirSync(file);
-        if (names.length > 128) unavailable('Retained runtime image count exceeds its bound.');
-        for (const name of names.sort()) {
-          const image = path.join(file, name);
-          if (!metadata(image)?.isDirectory() || !verifyRuntimeImage(image))
-            unavailable('Retained runtime image cannot be verified.', { file: image });
-          hash.update(image).update(readFileSync(path.join(image, 'runtime-image.json')));
-        }
-        continue;
-      }
+      // Legacy binary snapshots are disposable. Startup journals and broker
+      // registrations below retain the runtime reference for each review.
+      if (entry.name === 'runtimes') continue;
       if (entry.name === 'broker') {
         boundTree(file);
         if (entry.name === 'broker') {

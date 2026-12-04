@@ -12,6 +12,12 @@ import {
 import { AprError } from '../errors.mjs';
 import { atomicCreate } from '../protocol/store.mjs';
 import { verifyRuntimeImage } from './runtime-image.mjs';
+import {
+  isHistoricalRuntimeReference,
+  isInstalledRuntimeReference,
+  matchesInstalledRuntime,
+  sameRuntimeReference,
+} from './installed-runtime.mjs';
 
 const REGISTRATION_SCHEMA = 'ai-peer-review.broker-registration/v1';
 const DIGEST_RE = /^[a-f0-9]{64}$/;
@@ -206,7 +212,17 @@ export function inspectStartupAuthority({ workspace, project } = {}) {
     'superseded',
   ].includes(state.protocol.state);
   const reserved = existsSync(path.join(workspace, 'collateral-reservation.json'));
-  if (!evidence || (!reserved && !terminal)) return { status: 'recovery-required' };
+  if (!evidence) return { status: 'recovery-required' };
+  if (!reserved && !terminal) {
+    const { journal } = evidence;
+    if (
+      journal.stage === 'reserved' &&
+      isInstalledRuntimeReference(journal.runtime) &&
+      !matchesInstalledRuntime(journal.runtime)
+    )
+      return { status: 'runtime-changed-before-registration' };
+    return { status: 'recovery-required' };
+  }
   const context = state.protocol.startup.context;
   const paths = resolveReviewPaths({
     root: context.repository_root,
@@ -434,15 +450,19 @@ function transactionWorkspace(project, workspace) {
   }
 }
 
+function canRegisterRuntime(runtime) {
+  return isInstalledRuntimeReference(runtime)
+    ? matchesInstalledRuntime(runtime)
+    : verifyRuntimeImage(runtime);
+}
+
 function runtimeRecord(runtime) {
-  if (!verifyRuntimeImage(runtime)) {
+  if (!runtime)
     throw failure(
       'APR_BROKER_RUNTIME_MISSING',
-      'Registered runtime image is missing, incomplete, or no longer matches its manifest.',
-      'Fence broker automation, preserve the registration, and restore or explicitly recover the exact immutable runtime image.',
-      { runtimeRoot: runtime?.root ?? null }
+      'The review has no runtime reference.',
+      'Preserve the review evidence and start a new review sequence.'
     );
-  }
   return Object.freeze({
     root: runtime.root,
     entrypoint: runtime.entrypoint,
@@ -537,7 +557,15 @@ function registrationConflict(file, existing, requested) {
   );
 }
 
-export function registerReview({ project, requestDigest, workspace, runtime } = {}, store) {
+export function registerReview(input, store) {
+  return writeRegistration(input, store);
+}
+
+function writeRegistration(
+  { project, requestDigest, workspace, runtime } = {},
+  store,
+  restoringExactAuthority = false
+) {
   const identity = canonicalProject(project);
   if (!DIGEST_RE.test(requestDigest ?? '')) {
     throw failure(
@@ -576,6 +604,16 @@ export function registerReview({ project, requestDigest, workspace, runtime } = 
       registrationConflict(file, existing, registration);
     return result(existing, file);
   }
+  const historicalReference =
+    restoringExactAuthority &&
+    (isInstalledRuntimeReference(runtime) ||
+      isHistoricalRuntimeReference(runtime, identity.physicalRoot, requestDigest));
+  if (!historicalReference && !canRegisterRuntime(runtime))
+    throw failure(
+      'APR_BROKER_RUNTIME_MISSING',
+      'The runtime reference cannot be verified for a new registration.',
+      'Preserve the existing review evidence and start a new review sequence.'
+    );
   try {
     const payload = `${JSON.stringify(registration)}\n`;
     atomicCreate(file, payload);
@@ -701,6 +739,12 @@ export function inspectOfflineRecoveryCandidates(project) {
     const registrationFile = path.join(registrationRootPath, `${path.basename(workspace)}.json`);
     try {
       const authority = inspectStartupAuthority({ project, workspace });
+      if (authority.status === 'runtime-changed-before-registration')
+        throw failure(
+          'APR_RUNTIME_CHANGED',
+          'The installed runtime changed before this review registered.',
+          'Preserve the existing review evidence and start a new sequence in a distinct reviews root.'
+        );
       if (authority.status !== 'active' && authority.status !== 'terminal')
         throw failure(
           'APR_BROKER_REGISTRATION_RECOVERY_REQUIRED',
@@ -708,11 +752,11 @@ export function inspectOfflineRecoveryCandidates(project) {
           'Preserve the review and broker evidence.'
         );
       const journal = readStartupJournal(workspace);
-      if (!journal || !verifyRuntimeImage(journal.runtime))
+      if (!journal?.runtime)
         throw failure(
           'APR_BROKER_RUNTIME_MISSING',
-          'Pinned runtime image is not verified.',
-          'Restore the exact pinned runtime.'
+          'The review has no runtime reference.',
+          'Preserve the existing review evidence and start a new review sequence.'
         );
       let registration = null;
       if (lstatExists(registrationFile)) {
@@ -720,7 +764,7 @@ export function inspectOfflineRecoveryCandidates(project) {
         if (
           !ownedRegistration(project, registrationRootPath, registrationFile, registration) ||
           registration.request_digest !== authority.request_digest ||
-          registration.runtime.digest !== journal.runtime.digest ||
+          !sameRuntimeReference(registration.runtime, journal.runtime) ||
           registration.workspace !== workspace
         )
           throw failure(
@@ -729,6 +773,20 @@ export function inspectOfflineRecoveryCandidates(project) {
             'Preserve and inspect the exact registration.'
           );
       }
+      if (
+        !isInstalledRuntimeReference(journal.runtime) &&
+        !isHistoricalRuntimeReference(
+          journal.runtime,
+          project.physicalRoot,
+          journal.request_digest
+        ) &&
+        !verifyRuntimeImage(journal.runtime)
+      )
+        throw failure(
+          'APR_BROKER_RUNTIME_MISSING',
+          'The review runtime reference is invalid.',
+          'Preserve the existing review evidence and start a new review sequence.'
+        );
       const createdAt = journal.created_at ?? registration?.created_at ?? null;
       candidates.push(
         Object.freeze({
@@ -899,7 +957,11 @@ export async function reconcileRegistrations({
       workspace,
       registration
     );
-    if (authority?.status === 'absent' && registration === null) continue;
+    if (
+      registration === null &&
+      ['absent', 'runtime-changed-before-registration'].includes(authority?.status)
+    )
+      continue;
     if (!['active', 'terminal'].includes(authority?.status)) {
       authorityFailure('Contained review workspace has missing or ambiguous authority.', {
         workspace,
@@ -923,21 +985,22 @@ export async function reconcileRegistrations({
     if (current === null) {
       if (
         !DIGEST_RE.test(authority.request_digest ?? '') ||
-        !verifyRuntimeImage(authority.runtime) ||
+        !authority.runtime ||
         authority.runtime_digest !== authority.runtime.digest
       ) {
         authorityFailure('Missing registration cannot be rebuilt from incomplete exact evidence.', {
           workspace,
         });
       }
-      current = registerReview(
+      current = writeRegistration(
         {
           project: identity,
           requestDigest: authority.request_digest,
           workspace,
           runtime: authority.runtime,
         },
-        store
+        store,
+        true
       );
     }
     for (const [field, expected] of [
@@ -953,6 +1016,14 @@ export async function reconcileRegistrations({
         });
       }
     }
+    if (authority.runtime && !sameRuntimeReference(current.runtime, authority.runtime))
+      authorityFailure(
+        'Durable registration contradicts the runtime reference in review authority.',
+        {
+          file: current.registration_file,
+          workspace,
+        }
+      );
     reconciled.push(current);
   }
   return Object.freeze(reconciled);

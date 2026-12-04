@@ -4,13 +4,17 @@ import { PROVIDERS } from '../providers/registry.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import packageJson from '../../package.json' with { type: 'json' };
 import { canonicalProjectIdentity } from '../broker/identity.mjs';
 import { requestBroker as rawRequestBroker } from '../broker/client.mjs';
 import { registerReview, readStartupJournal, startupEvidence } from '../broker/registry.mjs';
 import { recordParticipantBinding } from '../broker/participant-binding.mjs';
 import { platformSecurity } from '../broker/platform.mjs';
-import { pinRuntimeImage, verifyRuntimeImage } from '../broker/runtime-image.mjs';
+import {
+  describeInstalledRuntime,
+  isInstalledRuntimeReference,
+  matchesInstalledRuntime,
+} from '../broker/installed-runtime.mjs';
 import { createGitRepository } from '../git/repository.mjs';
 import { loadConfig } from '../config/load.mjs';
 import { canonicalProjection, inspectReview } from '../protocol/service.mjs';
@@ -55,9 +59,7 @@ export function createStartupRuntime({
   const effectAtomicWrite = guarded(atomicWrite),
     effectAtomicCreate = guarded(atomicCreate),
     effectRegisterReview = guarded(registerReview),
-    effectParticipantBinding = guarded(recordParticipantBinding),
-    effectPinRuntimeImage = guarded(pinRuntimeImage);
-  const packageRoot = fileURLToPath(new URL('../..', import.meta.url));
+    effectParticipantBinding = guarded(recordParticipantBinding);
   const preparedRequests = new WeakMap();
   const DEFINITELY_NOT_SUBMITTED_ERRORS = new Set([
     'APR_PROVIDER_QUOTA',
@@ -172,46 +174,41 @@ export function createStartupRuntime({
           recovery: `Preserve ${journalFile} and reconcile the exact request.`,
         }
       );
-    if (prior?.stage === 'reserved' && preflight.existing) {
-      // Existing exact event authority may predate its derived reservations after
-      // an interrupted create. Repair that owned transaction before broker reload.
-      await withReviewLock(path.join(preflight.paths.scratch.absolute, 'startup'), () =>
-        startReview(resolvedInput, {
-          ...deps,
-          config: loaded,
-          validatedStartup: true,
-          requestDigest,
-          repairStartupIdentity: true,
-        })
-      );
-    }
     if (runtime.ownership === 'broker') {
-      image =
-        prior?.runtime ??
-        (deps.pinRuntimeImage ?? effectPinRuntimeImage)({
-          packageRoot,
-          nodeExecutable: realpathSync(process.execPath),
-          destination: path.join(root, '.scratch', 'peer-review', 'runtimes', requestDigest),
-        });
-      versions = prior?.versions ?? {
-        package_version: JSON.parse(
-          readFileSync(path.join(image.root, 'package/package.json'), 'utf8')
-        ).version,
+      const installed = describeInstalledRuntime();
+      image = prior?.runtime ?? installed;
+      const installedVersions = {
+        package_version: packageJson.version,
         broker_protocol_version: 1,
         node_major: Number(process.versions.node.split('.')[0]),
       };
+      versions = prior?.versions ?? installedVersions;
       if (
         !prior ||
         !['manual', 'launched', 'launch-pending', 'outcome-unknown'].includes(prior.stage)
       ) {
-        if (prior && !verifyRuntimeImage(image))
-          throw new AprError('APR_BROKER_RUNTIME_MISSING', 'The reserved runtime is unavailable.', {
-            recovery: `Restore the exact runtime at ${image.root}.`,
+        if (isInstalledRuntimeReference(image) && !matchesInstalledRuntime(image, installed))
+          throw new AprError('APR_RUNTIME_CHANGED', 'The installed review runtime has changed.', {
+            recovery:
+              'Preserve the existing review evidence and start a new sequence in a distinct reviews root.',
           });
+        if (prior?.stage === 'reserved' && preflight.existing) {
+          // Existing exact event authority may predate its derived reservations after
+          // an interrupted create. Repair that owned transaction before broker reload.
+          await withReviewLock(path.join(preflight.paths.scratch.absolute, 'startup'), () =>
+            startReview(resolvedInput, {
+              ...deps,
+              config: loaded,
+              validatedStartup: true,
+              requestDigest,
+              repairStartupIdentity: true,
+            })
+          );
+        }
         broker = await (deps.ensureBroker ?? ensureBroker)({
           project,
-          runtimeImage: image,
-          versions,
+          runtimeImage: installed,
+          versions: installedVersions,
           platform: brokerPlatform,
         });
       }

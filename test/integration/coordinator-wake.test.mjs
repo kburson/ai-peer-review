@@ -376,17 +376,14 @@ test('offline broker status survives a real missing native security helper witho
   assert.match(status.recovery.diagnostic.message, /security helper/);
 });
 
-test('offline broker reconcile restarts exact pinned runtime without replaying a launch', async (t) => {
+test('offline broker reconcile restarts the installed runtime without replaying a launch', async (t) => {
   const io = brokerIo(t, () => ({ status: 'recovery-only' }));
   const root = workspace(t, io.cwd);
   io.brokerConnect = async () => {
     throw Object.assign(new Error('missing discovery'), { code: 'APR_BROKER_STALE' });
   };
   let restart;
-  io.brokerReconcileRuntime = () => ({
-    versions: { package_version: '0.3.0', broker_protocol_version: 1, node_major: 26 },
-    runtimeImage: { root: '/pinned', nodeExecutable: process.execPath, digest: 'sha256:pinned' },
-  });
+  io.inspectBrokerReconcileTarget = (target) => assert.equal(target, root);
   io.brokerEnsure = async (input) => {
     restart = input;
     return {
@@ -398,7 +395,7 @@ test('offline broker reconcile restarts exact pinned runtime without replaying a
     };
   };
   assert.equal(await run(['broker', 'reconcile', root, '--json'], io), 0, io.stderrBytes.join(''));
-  assert.equal(restart.runtimeImage.root, '/pinned');
+  assert.equal(restart.runtimeImage, undefined);
   assert.equal(JSON.parse(io.stdoutBytes.at(-1)).status, 'recovery-only');
 });
 

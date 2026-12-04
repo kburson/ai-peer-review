@@ -4,7 +4,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { renderCommand } from '../cli/help-data.mjs';
-import { verifyRuntimeImage as defaultVerifyRuntimeImage } from '../broker/runtime-image.mjs';
+import {
+  isHistoricalRuntimeReference,
+  isInstalledRuntimeReference,
+  matchesInstalledRuntime,
+} from '../broker/installed-runtime.mjs';
 import { resolveContainedPath } from '../collateral/paths.mjs';
 import { AprError } from '../errors.mjs';
 import {
@@ -50,23 +54,15 @@ export function createClaudeLaunchOperations({
     return environment;
   }
 
-  function currentPackagePrefixAfterImageInspection(repositoryRoot, image, verifyImage) {
-    const directory = path.join(repositoryRoot, '.scratch', 'peer-review', 'runtimes');
-    const valid =
-      typeof image?.root === 'string' &&
-      path.isAbsolute(image.root) &&
-      path.dirname(image.root) === directory &&
-      typeof image.nodeExecutable === 'string' &&
-      typeof image.entrypoint === 'string' &&
-      verifyImage(image);
+  function resolveCurrentPackagePrefix(repositoryRoot, reference, requestDigest) {
+    const valid = isInstalledRuntimeReference(reference)
+      ? matchesInstalledRuntime(reference)
+      : isHistoricalRuntimeReference(reference, repositoryRoot, requestDigest);
     if (!valid)
       throw new AprError(
         'APR_BROKER_RUNTIME_MISSING',
-        'The sealed reviewer runtime is unavailable.',
-        {
-          recovery:
-            'Preserve the review and its verified runtime-image evidence; run only the current selected installation.',
-        }
+        'The reviewer runtime reference does not match the installed runtime or historical review.',
+        { recovery: 'Preserve the existing review evidence and start a new review sequence.' }
       );
     return [realpathSync(process.execPath), PACKAGE_BIN];
   }
@@ -464,7 +460,7 @@ export function createClaudeLaunchOperations({
     model,
     effort,
     runtimeImage = null,
-    verifyImage = defaultVerifyRuntimeImage,
+    requestDigest,
   } = {}) {
     let physicalRoot;
     try {
@@ -503,7 +499,7 @@ export function createClaudeLaunchOperations({
     const selectedEffort = safeIdentifier(effort, 'effort');
     const rule = encodeClaudeEditRule(response.absolute);
     const currentPrefix = runtimeImage
-      ? currentPackagePrefixAfterImageInspection(physicalRoot, runtimeImage, verifyImage)
+      ? resolveCurrentPackagePrefix(physicalRoot, runtimeImage, requestDigest)
       : null;
     const join = packageCommand('join', resolvedInvitation.absolute, currentPrefix);
     const submit = packageCommand('submit', workspace.absolute, currentPrefix);
@@ -845,7 +841,13 @@ export function createClaudeLaunchOperations({
     return Object.freeze({ ...value });
   }
 
-  function buildClaudeReviewerResume({ repositoryRoot, invitation, routing, runtimeImage } = {}) {
+  function buildClaudeReviewerResume({
+    repositoryRoot,
+    invitation,
+    routing,
+    runtimeImage,
+    requestDigest,
+  } = {}) {
     let physicalRoot;
     try {
       physicalRoot = realpathSync(exactPath(repositoryRoot, 'repository'));
@@ -882,6 +884,7 @@ export function createClaudeLaunchOperations({
       model: state?.model,
       effort: state?.effort,
       runtimeImage,
+      requestDigest,
     });
     readLaunchState(contract, defaultFingerprintSession, { allowPriorResponse: true });
     return contract;

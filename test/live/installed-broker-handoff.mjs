@@ -169,12 +169,6 @@ async function run() {
     await load('src/broker/client.mjs');
   requestBroker = installedRequestBroker;
   const { createGitRepository } = await load('src/git/repository.mjs');
-  const { pinRuntimeImage } = await load('src/broker/runtime-image.mjs');
-  const runtimeImage = pinRuntimeImage({
-    packageRoot: realpathSync(installed),
-    nodeExecutable: realpathSync(process.execPath),
-    destination: path.join(scratch, 'runtime-image'),
-  });
   const platform = {
     ...platformSecurity(),
     repository: createGitRepository(),
@@ -203,7 +197,6 @@ async function run() {
   brokerClient = await ensureBroker({
     project,
     platform,
-    runtimeImage,
     versions: {
       package_version: JSON.parse(readFileSync(path.join(installed, 'package.json'), 'utf8'))
         .version,

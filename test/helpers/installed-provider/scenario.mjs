@@ -72,7 +72,6 @@ try {
   client = await ensureBroker({
     project,
     platform,
-    runtimeImage: JSON.parse(process.env.APR_FIXTURE_IMAGE),
     versions: {
       package_version: packageVersion,
       broker_protocol_version: 1,

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import packageJson from '../../package.json' with { type: 'json' };
 
 import { createReviewWorker } from '../../src/broker/worker.mjs';
 import { launchReviewerOperation, reconcileReviewerLaunch } from '../helpers/broker-launch-api.mjs';
@@ -895,20 +896,122 @@ test('manual fence revalidates a launch outcome changed during suspension', asyn
   assert.equal(existsSync(path.join(started.paths.workspace, 'manual-fence.json')), false);
 });
 
-test('registered exact retry stays offline and retains the originally pinned runtime', async (t) => {
+test('broker startup records the installed runtime without writing a project snapshot', async (t) => {
+  const fx = fixture();
+  t.after(fx.cleanup);
+  const started = await startReview(request(fx.root), fixtureStartupDeps);
+  const journal = registry.readStartupJournal(started.paths.workspace);
+  assert.equal(existsSync(path.join(fx.root, '.scratch/peer-review/runtimes')), false);
+  assert.equal(journal.runtime.nodeExecutable, realpathSync(process.execPath));
+  assert.equal(journal.runtime.entrypoint, path.join(journal.runtime.root, 'bin/peer-review.mjs'));
+  const registration = JSON.parse(readFileSync(journal.registration_file, 'utf8'));
+  assert.deepEqual(registration.runtime, journal.runtime);
+});
+
+test('startup preserves an interrupted review if its installed runtime changed', async (t) => {
+  const fx = fixture();
+  t.after(fx.cleanup);
+  await assert.rejects(
+    startReview(request(fx.root), {
+      ...fixtureStartupDeps,
+      initializeReview: async (...args) => {
+        await initializeReview(...args);
+        throw new Error('interrupt after initial event');
+      },
+    }),
+    /interrupt after initial event/
+  );
+  const workspace = path.join(fx.root, '.scratch/peer-review/transaction-review');
+  const file = path.join(workspace, 'startup-request.json');
+  const journal = registry.readStartupJournal(workspace);
+  journal.runtime.digest = `sha256:${'b'.repeat(64)}`;
+  const prior = JSON.stringify(journal);
+  writeFileSync(file, prior);
+  const eventsFile = path.join(workspace, 'events.jsonl');
+  const events = readFileSync(eventsFile);
+  const project = { physicalRoot: fx.root, digest: journal.descriptor.project_root_digest };
+  assert.deepEqual(registry.inspectOfflineRecoveryCandidates(project).unverifiable, [
+    { workspace, code: 'APR_RUNTIME_CHANGED' },
+  ]);
+  assert.deepEqual(
+    await registry.reconcileRegistrations({
+      project,
+      store: { root: path.join(fx.root, '.scratch/peer-review/broker/registrations') },
+      inspectAuthority: registry.inspectStartupAuthority,
+    }),
+    []
+  );
+  await assert.rejects(startReview(request(fx.root), fixtureStartupDeps), {
+    code: 'APR_RUNTIME_CHANGED',
+  });
+  assert.equal(readFileSync(file, 'utf8'), prior);
+  assert.deepEqual(readFileSync(eventsFile), events);
+  assert.equal(existsSync(path.join(workspace, 'collateral-reservation.json')), false);
+  assert.equal(existsSync(path.join(fx.root, '.scratch/peer-review/runtimes')), false);
+});
+
+test('offline recovery preserves registered historical review evidence without its old snapshot', async (t) => {
+  const fx = fixture();
+  t.after(fx.cleanup);
+  const started = await startReview(request(fx.root), fixtureStartupDeps);
+  const workspace = started.paths.workspace;
+  const journalFile = path.join(workspace, 'startup-request.json');
+  const journal = registry.readStartupJournal(workspace);
+  const registration = JSON.parse(readFileSync(journal.registration_file, 'utf8'));
+  const root = path.join(fx.root, '.scratch/peer-review/runtimes', journal.request_digest);
+  const historical = {
+    root,
+    entrypoint: path.join(root, 'package/bin/peer-review.mjs'),
+    nodeExecutable: path.join(root, 'node', process.platform === 'win32' ? 'node.exe' : 'node'),
+    digest: `sha256:${'b'.repeat(64)}`,
+  };
+  writeFileSync(journalFile, JSON.stringify({ ...journal, runtime: historical }));
+  writeFileSync(
+    journal.registration_file,
+    JSON.stringify({ ...registration, runtime: historical })
+  );
+  const eventsFile = path.join(workspace, 'events.jsonl');
+  const events = readFileSync(eventsFile);
+  const inspected = registry.inspectOfflineRecoveryCandidates({
+    physicalRoot: fx.root,
+    digest: registration.project_digest,
+  });
+  assert.equal(inspected.candidates[0]?.workspace, workspace);
+  assert.equal(inspected.candidates[0]?.runtime_digest, historical.digest);
+  unlinkSync(journal.registration_file);
+  const reconcile = () =>
+    registry.reconcileRegistrations({
+      project: { physicalRoot: fx.root, digest: registration.project_digest },
+      store: { root: path.dirname(journal.registration_file) },
+      inspectAuthority: registry.inspectStartupAuthority,
+    });
+  const recovered = await reconcile();
+  assert.equal(recovered[0]?.workspace, workspace);
+  assert.deepEqual(recovered[0]?.runtime, historical);
+  writeFileSync(
+    journal.registration_file,
+    JSON.stringify({
+      ...registration,
+      runtime: { ...historical, entrypoint: path.join(root, 'other.mjs') },
+    })
+  );
+  await assert.rejects(reconcile(), { code: 'APR_BROKER_REGISTRATION_RECOVERY_REQUIRED' });
+  assert.deepEqual(readFileSync(eventsFile), events);
+  assert.equal(existsSync(root), false);
+});
+
+test('registered exact retry stays offline and retains its original runtime reference', async (t) => {
   const fx = fixture();
   t.after(fx.cleanup);
   const first = await startReview(request(fx.root), fixtureStartupDeps);
   const second = await startReview(request(fx.root), {
     ...fixtureStartupDeps,
-    pinRuntimeImage: () => {
-      throw new Error('must not repin');
-    },
     ensureBroker: () => {
       throw new Error('must not reconnect completed startup');
     },
   });
   assert.equal(second.review_id, first.review_id);
+  assert.equal(existsSync(path.join(fx.root, '.scratch/peer-review/runtimes')), false);
 });
 
 test('prepared startup rejects changed identity before authority or dispatch', async (t) => {
@@ -943,7 +1046,7 @@ test('startup uses the broker platform OS principal for project identity', async
   assert.equal(principal, 'os-principal-fixture');
 });
 
-test('broker preparation uses the pinned package version instead of the invoking package version', async (t) => {
+test('broker preparation uses the invoking package version', async (t) => {
   const fx = fixture();
   t.after(fx.cleanup);
   let observed;
@@ -954,7 +1057,7 @@ test('broker preparation uses the pinned package version instead of the invoking
       return { close() {} };
     },
   });
-  assert.equal(observed.package_version, '9.8.7-fixture');
+  assert.equal(observed.package_version, packageJson.version);
 });
 
 test('corrupt startup evidence fails closed without a provider retry or journal deletion', async (t) => {
@@ -1724,7 +1827,6 @@ function dependencies(providerCalls = []) {
         },
       },
     },
-    pinRuntimeImage: fixtureStartupDeps.pinRuntimeImage,
   };
 }
 
