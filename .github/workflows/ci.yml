@@ -67,7 +67,9 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-node@v6
         with:
-          node-version: ${{ matrix.node }}
+          # A semver range excludes prereleases and keeps the current lane moving forward.
+          node-version: ${{ matrix.node == 'current' && '>=24.0.0' || matrix.node }}
+          check-latest: ${{ matrix.node == 'current' }}
           cache: npm
       - run: npm ci
       - name: Warm offline runtime dependencies
